@@ -25,7 +25,8 @@ inline QString legacy_backup_path(const QString& dir) { return dir + "/eski-list
 inline QString legacy_default_path(const QString& dir) { return dir + "/eski-varsayilan-liste.txt"; }
 
 inline bool valid_domain(const QString& d) {
-    static const QRegularExpression re("^(?=.{3,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z0-9-]{2,63}$");
+    // anchoredPattern: tüm dizgiyi eşler. Eski "^...$" sondaki "\n" öncesinde de eşleşirdi ("a.com\n" geçerli sayılırdı).
+    static const QRegularExpression re(QRegularExpression::anchoredPattern("(?=.{3,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z0-9-]{2,63}"));
     return re.match(d).hasMatch();
 }
 

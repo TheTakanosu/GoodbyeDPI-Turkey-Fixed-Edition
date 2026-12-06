@@ -1,7 +1,12 @@
 #pragma warning(disable : 4996)
 
+#include "dns_tutucu.h" // winsock2.h içerir: windows.h'den önce
 #include "TheTakanosu_Elite.h"
 #include "kara_liste.h"
+#include "tunel_liste.h"
+#include "tunel_config.h"
+#include "nrpt_betik.h"
+#include "dns_dogrula.h"
 #include <QTimer>
 #include <windows.h>
 #include <windowsx.h>
@@ -146,11 +151,11 @@ static bool write_list(const QString& path, const QStringList& lines) { return k
 // Seçilen alan adları sing-box + WireGuard tünelinden yurt dışına çıkar, gerisi doğrudan bağlanır.
 // Dosyalar (özel anahtarlı yapılandırma dahil) yalnız yöneticinin yazabildiği uygulama klasöründe durur.
 // ==========================================
+using tunel::nrpt_script; // NRPT betiği üretimi: nrpt_betik.h (saf mantık, test/tunel_test.cpp)
 static QString tunnel_dir() { return QCoreApplication::applicationDirPath() + "/tunnel"; }
 static QString tunnel_conf_path() { return tunnel_dir() + "/baglanti.conf"; }
 static QString tunnel_vless_path() { return tunnel_dir() + "/baglanti.vless"; } // kendi sunucusu (VLESS + Reality)
 static const char* TUNNEL_CHECK_DOMAIN = "ifconfig.co"; // çıkış ülkesini ölçmek için hep tünelden geçer
-static const char* TUNNEL_NRPT_COMMENT = "TheTakanosu Elite Tunel";
 
 static QStringList default_tunnel_domains() {
     return {
@@ -194,26 +199,141 @@ static bool tunnel_enabled() {
     return QSettings(takanosu_settings_path(), QSettings::IniFormat).value("tunnel_enabled", false).toBool();
 }
 
-static bool domain_in_tunnel(const QString& entry, const QStringList& domains) {
-    const QString e = entry.trimmed().toLower();
-    for (const QString& d : domains) {
-        if (e == d || e.endsWith("." + d)) return true;
-    }
-    return false;
+// Tünel yapılandırma tipleri ve ayrıştırıcılar tunel_config.h içinde (saf mantık, test/tunel_test.cpp ile sınanır)
+using tunel::WgConf;
+using tunel::parse_wg_conf;
+using tunel::parse_vless_url;
+static WgConf load_tunnel_conf(); // aşağıda tanımlı (tünel yapılandırması bölümü)
+
+// ---- Tünel modu ve listeleri (settings.ini kullanıcı yazabilir: her değer okunurken doğrulanır) ----
+static tunel::Mod tunnel_mode() {
+    return tunel::parse_mod(QSettings(takanosu_settings_path(), QSettings::IniFormat).value("tunnel_mode", "whitelist").toString());
+}
+static void tunnel_set_mode(tunel::Mod m) {
+    QSettings(takanosu_settings_path(), QSettings::IniFormat).setValue("tunnel_mode", tunel::mod_to_string(m));
 }
 
-// Tünel açıkken tünele giden siteler GoodbyeDPI/Zapret listesinden çıkarılır:
-// motorun sahte el sıkışma paketi tünelin içine de düşüp bağlantıyı bozuyor (2026-10-12 testinde kanıtlandı).
-static QString tunnel_filtered_list(const QString& src, const QString& name) {
-    if (!tunnel_enabled()) return src;
-    const QStringList domains = tunnel_domains_with_check();
-    QStringList kept;
-    for (const QString& line : read_list(src)) {
-        if (!domain_in_tunnel(line, domains)) kept << line;
+// Full modun "doğrudan çıkacak siteler" listesi. Anahtar yoksa varsayılan; anahtar var ve boşsa boş liste kalıcı.
+// ifconfig.co (çıkış ölçümü) ve onun ebeveyni/alt alanı doğrudan listede olamaz: her zaman çıkarılır.
+static bool tunnel_is_check_domain_related(const QString& d) {
+    const QStringList chk{ tunel::check_domain() };
+    return tunel::domain_matches(d, chk) || tunel::domain_matches(tunel::check_domain(), QStringList{ d });
+}
+static QStringList tunnel_strip_check_domain(const QStringList& in) {
+    QStringList out;
+    for (const QString& d : in) if (!tunnel_is_check_domain_related(d)) out << d;
+    return out;
+}
+static QStringList tunnel_direct_domains() {
+    QSettings s(takanosu_settings_path(), QSettings::IniFormat);
+    const QStringList saved = s.contains("tunnel_direct_domains") ? s.value("tunnel_direct_domains").toStringList() : tunel::default_direct_domains();
+    return tunnel_strip_check_domain(tunel::sanitize_domains(saved));
+}
+// Kullanıcının ek doğrudan süreçleri / CIDR'ları (doğrulamalı; geçersiz girdi sessizce atılır)
+static QStringList tunnel_direct_processes_user() {
+    return tunel::sanitize_processes(QSettings(takanosu_settings_path(), QSettings::IniFormat).value("tunnel_direct_processes").toStringList());
+}
+static QStringList tunnel_direct_cidrs_user() {
+    return tunel::sanitize_cidrs(QSettings(takanosu_settings_path(), QSettings::IniFormat).value("tunnel_direct_cidrs").toStringList());
+}
+static bool tunnel_geoip_tr() {
+    return QSettings(takanosu_settings_path(), QSettings::IniFormat).value("tunnel_geoip_tr", false).toBool();
+}
+
+static QStringList tunnel_list_for_mode(tunel::Mod m) {
+    return m == tunel::Mod::Full ? tunnel_direct_domains() : tunnel_domains();
+}
+static void tunnel_set_list_for_mode(tunel::Mod m, const QStringList& list) {
+    QStringList clean;
+    if (m == tunel::Mod::Full) clean = tunnel_strip_check_domain(tunel::sanitize_domains(list));
+    else {
+        // Whitelist: mevcut tunnel_domains() ile aynı katılık (tek etiketli "tr" gibi istisnalar yalnız full moda ait)
+        for (const QString& d : tunel::sanitize_domains(list)) if (valid_domain(d)) clean << d;
     }
+    QSettings(takanosu_settings_path(), QSettings::IniFormat).setValue(m == tunel::Mod::Full ? "tunnel_direct_domains" : "tunnel_domains", clean);
+}
+static QStringList tunnel_default_list_for_mode(tunel::Mod m) {
+    return m == tunel::Mod::Full ? tunel::default_direct_domains() : default_tunnel_domains();
+}
+
+static bool tunnel_full_ack() {
+    return QSettings(takanosu_settings_path(), QSettings::IniFormat).value("tunnel_full_ack", false).toBool();
+}
+static void tunnel_set_full_ack() {
+    QSettings(takanosu_settings_path(), QSettings::IniFormat).setValue("tunnel_full_ack", true);
+}
+static bool tunnel_killswitch() {
+    return QSettings(takanosu_settings_path(), QSettings::IniFormat).value("tunnel_killswitch", false).toBool();
+}
+static void tunnel_set_killswitch(bool on) {
+    QSettings(takanosu_settings_path(), QSettings::IniFormat).setValue("tunnel_killswitch", on);
+}
+
+// Kill-switch yalnız DNS (NRPT) düzeyinde çalışır, güvenlik duvarı değildir: dürüst sınır notu
+static QString kill_switch_limit_note() {
+    return "Not: Kill-switch yalnız DNS'i keser; IP adresiyle doğrudan bağlanan ya da kendi güvenli DNS'ini (DoH) kullanan uygulamalar (ör. tarayıcının güvenli DNS'i) yine de tünelsiz çıkabilir.";
+}
+
+// Açılışta otomatik tünel kurma bekleme süresi (sn): tam modda tüm trafik tünele bağlı olduğundan kısa tutulur
+static int tunnel_startup_wait_seconds() {
+    return tunnel_mode() == tunel::Mod::Full ? 15 : 60;
+}
+
+// tunnel_filtered_list yazamazsa uyarı metni burada bekler; çağıran (PowerToysDashboard) log + bildirim yapar
+static QString& tunnel_list_warning_ref() { static QString w; return w; }
+static QString tunnel_take_list_warning() { const QString w = tunnel_list_warning_ref(); tunnel_list_warning_ref().clear(); return w; }
+
+// Tünel açıkken GoodbyeDPI/Zapret listesi süzülür (kural: tunel::filter_engine_list):
+// Whitelist: tünele giden siteler çıkar (motorun sahte el sıkışma paketi tünelin içine de düşüp bağlantıyı bozuyor, 2026-10-12).
+// Full: yalnız doğrudan listenin kapsadığı siteler kalır (geri kalan her şey zaten tünelde).
+// Reality sni'si ve sunucu adresi her iki modda listeden çıkar (tünelin kendi trafiği).
+// Tam modda tünel kurulamadı (bail) ve NRPT temizlendi: trafik doğrudan çıkıyor, ayar ise "açık" kaldı. Bu durumda motor listesi
+// süzülmez (yoksa DPI motoru yalnız doğrudan listede çalışır, engelli siteler açılmaz). Tünel süreci gerçekten başlayınca sıfırlanır.
+static bool& tunnel_engine_unfiltered_ref() { static bool v = false; return v; }
+// Açılışta sing-box.exe yoktu ve fail-open bilerek uygulandı (kill-switch dahil): bail bu durumda NRPT'ye hiç dokunmaz, yalnız durum etiketi günceller.
+static bool& tunnel_forced_open_ref() { static bool v = false; return v; }
+// Tam mod + kill-switch süresince 127.0.0.54:53'ü KESİNTİSİZ tutan nesne (bkz. dns_tutucu.h). sing-box 127.0.0.53'te dinler;
+// fail-closed catch-all NRPT .54'e bakar, .53'e yalnız sahip PID doğrulanınca çevrilir.
+static LoopbackDnsHolder& dns_holder() { static LoopbackDnsHolder h(0x7F000036UL); return h; }
+// Kill-switch durum metni: gerçek duruma göre (adres tutuluyorsa DNS kesik, tutulamıyorsa kill-switch uygulanamıyor)
+static QString ks_state_text() {
+    return dns_holder().held()
+        ? QString("Kill-switch açık: DNS 127.0.0.54'e yönlendirildi ve kesik, yeniden bağlanana kadar siteler açılmaz. ") + "Not: Kill-switch yalnız DNS'i keser; IP adresiyle doğrudan bağlanan ya da kendi güvenli DNS'ini (DoH) kullanan uygulamalar yine de tünelsiz çıkabilir."
+        : QString("Kill-switch açık ama UYGULANAMIYOR (127.0.0.54:53 tutulamadı): trafik tünelsiz çıkabilir.");
+}
+
+static QString tunnel_filtered_list(const QString& src, const QString& name) {
+    if (!tunnel_enabled() || tunnel_engine_unfiltered_ref()) return src;
+    const tunel::Mod mod = tunnel_mode();
+    QStringList extra_exclude;
+    const WgConf c = load_tunnel_conf();
+    if (c.ok) {
+        if (c.vless && !c.sni.isEmpty()) extra_exclude << c.sni;
+        if (!c.host.isEmpty()) extra_exclude << c.host;
+    }
+    const QStringList kept = tunel::filter_engine_list(read_list(src), mod, tunnel_domains(),
+                                                       mod == tunel::Mod::Full ? tunnel_direct_domains() : QStringList(), extra_exclude);
+    // DOĞRULANMALI: full modda hiçbir site doğrudan listeyle kesişmezse "kept" boş kalır; boş liste dosyasının
+    // GoodbyeDPI (--blacklist) ve Zapret (--hostlist) tarafında nasıl davrandığı (hiç eşleşmeme mi, hata mı) gerçek çalıştırmayla test edilmedi.
     QDir().mkpath(tunnel_dir());
     const QString out = tunnel_dir() + "/" + name;
-    return write_list(out, kept) ? out : src;
+    if (!write_list(out, kept)) {
+        // Süzülmüş liste yazılamazsa orijinali dönmek full modda tehlikeli: tünele giden tüm siteler motor listesinde kalır
+        // ve sahte paket tünele düşüp TUN'u bozabilir. Bu yüzden full modda boş yol döner: çağıran (start_engine) listeyi bulamayıp
+        // motoru başlatmaz (güvenli taraf: DPI motoru yok, tünel bozulmaz) ve uyarı log + bildirimle görünür olur.
+        // Whitelist'te eski davranış (sessiz geri dönüş) korunur.
+        if (mod == tunel::Mod::Full) {
+            if (name == "motor-ozel-liste.txt") {
+                // Ana liste uyarısı zaten bekliyorsa (daha ciddi) üzerine yazılmaz
+                if (tunnel_list_warning_ref().isEmpty())
+                    tunnel_list_warning_ref() = "Tünel için süzülmüş özel liste yazılamadı (" + name + "); DPI motoru özel sitelerin olmadığı hâliyle çalışıyor, özel listedeki siteler açılmayabilir.";
+            } else
+                tunnel_list_warning_ref() = "Tünel için süzülmüş motor listesi yazılamadı (" + name + "); tam tünelde bağlantıyı bozmamak için DPI motoru başlatılmadı.";
+            return QString();
+        }
+        return src;
+    }
+    return out;
 }
 
 // ==========================================
@@ -683,6 +803,10 @@ void PowerToysDashboard::check_internet(std::function<void(bool online)> done) {
 // 🎯 GERÇEK SANSÜR TESTİ: Discord'a HTTPS (TLS/SNI) bağlantısı kurulabiliyor mu?
 // Eski sürüm "ping discord.com" yapıyordu; ping (ICMP) DPI'a takılmadığı için sansür aşılmasa bile "BAŞARILI" diyordu.
 // Vodafone/Kablonet'te "bazen çalışıyor" sorununun asıl sebebi buydu.
+// Tam tünel notu: tam modda varsayılan doğrudan listede discord.com/discord.gg/discordapp.* ve ipinfo.io var; bu yüzden
+// bu test, probe_discord, detect_isp ve Nöbetçi (health_check) tünelden değil doğrudan ISS hattından çıkar ve
+// DPI motorunun gerçek durumunu ölçmeye devam eder. Kullanıcı bu alan adlarını doğrudan listeden silerse ölçüm tünelden
+// geçer (ISS tespiti de tünel çıkışının ISS'ini bildirir); bu durum kullanıcı tercihidir, burada ek kod gerekmez.
 void PowerToysDashboard::test_dpi_bypass(std::function<void(bool passed, const QString& detail)> done) {
     // ISS'ler engeli aralıklı uygulayabiliyor (TT'de şifreli DNS tek başına 20 denemede 5 kez geçti).
     // Bu yüzden tek başarı yetmez: 3 tur boyunca iki adresin de HER denemede açılması gerekir.
@@ -733,6 +857,7 @@ void PowerToysDashboard::probe_discord(int attempts, std::function<void(int ok, 
 }
 
 // ISS tespiti (HTTPS üzerinden, AS numarasıyla: isim değişse bile doğru eşleşir)
+// Tam tünelde ipinfo.io varsayılan olarak doğrudan listede: gerçek ISS görünür (tünel çıkışı değil). Ek kod gerekmez.
 void PowerToysDashboard::detect_isp(std::function<void(int isp_index, const QString& isp_text)> done) {
     run_async(sys_tool("curl.exe"), { "-s", "--ssl-no-revoke", "--max-time", "5", "https://ipinfo.io/org" }, 8000,
         [done](int, const QString& out) {
@@ -778,6 +903,15 @@ static QStringList powershell_args(const QString& script) {
     return { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", QString::fromLatin1(utf16.toBase64()) };
 }
 
+// Tam tünel modunda "Elite Tunel" sanal kartı varsayılan geçide sahip olur; DNS araçları bu kartı dolaşmamalı
+// (DNS yedeğine geçici kart yazılmaz, --restore-dns olmayan kartı geri yüklemeye çalışmaz).
+// Sabit, doğrulanmış bir ad: betiklere yalnız __TUNNEL_ALIAS__ yer tutucusu üzerinden gömülür.
+static const char* DNS_TUNNEL_ALIAS = "Elite Tunel";
+
+static QString dns_script_embed_alias(QString script) {
+    return script.replace("__TUNNEL_ALIAS__", QString::fromLatin1(DNS_TUNNEL_ALIAS));
+}
+
 static const char* DNS_APPLY_SCRIPT = R"PS(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -797,7 +931,7 @@ try {
             Add-DnsClientDohServerAddress -ServerAddress $ip -DohTemplate $tpl -AutoUpgrade $true -AllowFallbackToUdp $false | Out-Null
         }
     }
-    foreach ($c in Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway -or $_.IPv6DefaultGateway }) {
+    foreach ($c in Get-NetIPConfiguration | Where-Object { ($_.IPv4DefaultGateway -or $_.IPv6DefaultGateway) -and $_.InterfaceAlias -ne '__TUNNEL_ALIAS__' }) {
         $idx = $c.InterfaceIndex
         $guid = (Get-NetAdapter -InterfaceIndex $idx).InterfaceGuid
         $ns4 = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$guid" -Name NameServer -ErrorAction SilentlyContinue).NameServer
@@ -816,7 +950,7 @@ try {
         netsh interface ipv6 set dnsservers name=$idx static $($v6[0]) primary validate=no | Out-Null
         netsh interface ipv6 add dnsservers name=$idx $($v6[1]) index=2 validate=no | Out-Null
         foreach ($k in $keys) {
-            New-Item -Path "$base\$($k.key)" -Force | Out-Null
+            if (-not (Test-Path -Path "$base\$($k.key)")) { New-Item -Path "$base\$($k.key)" -Force | Out-Null }
             New-ItemProperty -Path "$base\$($k.key)" -Name DohFlags -PropertyType QWord -Value 1 -Force | Out-Null
         }
     }
@@ -829,19 +963,9 @@ try {
 }
 )PS";
 
-// Yedekteki değerler PowerShell'e gömülmeden önce sıkı biçimde doğrulanır (komut enjeksiyonuna karşı)
-static bool safe_ip(const QString& s) {
-    static const QRegularExpression re("^[0-9A-Fa-f:.]{2,45}$");
-    return re.match(s).hasMatch();
-}
-
-static QStringList safe_ip_list(const QString& s) {
-    QStringList out;
-    for (const QString& part : s.split(QRegularExpression("[ ,;]+"), Qt::SkipEmptyParts)) {
-        if (safe_ip(part)) out << part;
-    }
-    return out;
-}
+// Yedekteki değerler PowerShell'e gömülmeden önce sıkı biçimde doğrulanır (komut enjeksiyonuna karşı): dns_dogrula.h
+using dns_dogrula::safe_ip;
+using dns_dogrula::safe_ip_list;
 
 bool takanosu_restore_dns() {
     QFile f(dns_backup_path());
@@ -849,18 +973,21 @@ bool takanosu_restore_dns() {
     const QJsonObject backup = QJsonDocument::fromJson(f.readAll()).object();
     f.close();
 
-    static const QRegularExpression guid_re("^\\{[0-9A-Fa-f-]{36}\\}$");
-    static const QRegularExpression tpl_re("^https://[A-Za-z0-9./-]+$");
+    static const QRegularExpression guid_re(QRegularExpression::anchoredPattern("\\{[0-9A-Fa-f-]{36}\\}"));
+    static const QRegularExpression tpl_re(QRegularExpression::anchoredPattern("https://[A-Za-z0-9./-]+"));
 
-    QString script = "$ErrorActionPreference = 'Continue'\n";
+    // Çıkış kodu: $bad (DoH ayarı/bayrağı, IPv4 ya da (IPv6 bağlaması açık kartta) IPv6 DNS geri yazımı başarısızsa 1). Yalnızca son komutun $?'ına yaslanılmaz: kod 0 yedeği siler.
+    QString script = "$ErrorActionPreference = 'Continue'\n$bad = 0\n";
     for (const QJsonValue& v : backup.value("doh").toArray()) {
         const QJsonObject d = v.toObject();
         const QString ip = d.value("ip").toString();
         if (!safe_ip(ip)) continue;
         const QString tpl = d.value("tpl").toString();
         if (d.value("exists").toBool() && tpl_re.match(tpl).hasMatch()) {
-            script += QString("Set-DnsClientDohServerAddress -ServerAddress '%1' -DohTemplate '%2' -AutoUpgrade $%3 -AllowFallbackToUdp $%4 | Out-Null\n")
+            // Set kayıt yoksa (Windows girdiyi silmiş olabilir) hata verir: o zaman Add denenir; ikisi de olmazsa $bad
+            const QString args = QString("-ServerAddress '%1' -DohTemplate '%2' -AutoUpgrade $%3 -AllowFallbackToUdp $%4 -ErrorAction Stop | Out-Null")
                 .arg(ip, tpl, d.value("auto").toBool() ? "true" : "false", d.value("udp").toBool() ? "true" : "false");
+            script += QString("try { Set-DnsClientDohServerAddress %1 } catch { try { Add-DnsClientDohServerAddress %1 } catch { $bad = 1 } }\n").arg(args);
         }
         else {
             script += QString("Remove-DnsClientDohServerAddress -ServerAddress '%1' -ErrorAction SilentlyContinue | Out-Null\n").arg(ip);
@@ -873,9 +1000,14 @@ bool takanosu_restore_dns() {
         const QStringList ns4 = safe_ip_list(a.value("ns4").toString());
         const QStringList ns6 = safe_ip_list(a.value("ns6").toString());
 
-        script += QString("$idx = (Get-NetAdapter | Where-Object { $_.InterfaceGuid -eq '%1' }).ifIndex\n").arg(guid);
+        // Elite Tunel kartı (eski bir yedekte yanlışlıkla varsa) geri yüklenmez
+        script += dns_script_embed_alias(QString("$idx = (Get-NetAdapter | Where-Object { $_.InterfaceGuid -eq '%1' -and $_.Name -ne '__TUNNEL_ALIAS__' }).ifIndex\n").arg(guid));
         script += "if ($idx) {\n";
-        static const QRegularExpression key_re("^Doh6?\\\\[0-9A-Fa-f:.]{2,45}$");
+        // IPv6 satırları yalnız kartta IPv6 bağlaması açıksa hata sayılır (IPv6'sız/devre dışı kartta netsh doğal olarak hata verir)
+        // Get-NetAdapterBinding'in -InterfaceIndex parametresi YOK: kart adı alınıp -Name ile sorulur; sorgu başarısızsa $v6on kapalı kalır
+        script += "  $v6on = $false; $nm = (Get-NetAdapter -InterfaceIndex $idx -ErrorAction SilentlyContinue).Name\n";
+        script += "  if ($nm) { $v6on = [bool](Get-NetAdapterBinding -Name $nm -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Where-Object { $_.Enabled }) }\n";
+        static const QRegularExpression key_re(QRegularExpression::anchoredPattern("Doh6?\\\\[0-9A-Fa-f:.]{2,45}"));
         const QString base = QString("HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Dnscache\\InterfaceSpecificParameters\\%1\\DohInterfaceSettings").arg(guid);
         for (const QJsonValue& kv : a.value("keys").toArray()) {
             const QJsonObject k = kv.toObject();
@@ -883,54 +1015,102 @@ bool takanosu_restore_dns() {
             if (!key_re.match(key).hasMatch()) continue;
             const qint64 flags = static_cast<qint64>(k.value("flags").toDouble(-1));
             if (k.value("existed").toBool() && flags >= 0)
-                script += QString("  Set-ItemProperty -Path '%1\\%2' -Name DohFlags -Value %3 -Type QWord -ErrorAction SilentlyContinue\n").arg(base, key).arg(flags);
+                // Anahtar kaybolmuş olabilir (Windows silmiş): yoksa oluşturulur (-Force yalnız anahtar YOKSA çalışır ve ara anahtarları da oluşturur; var olan anahtara uygulanmaz, içindeki değerler korunur), eksik anahtar hata sayılmaz
+                script += QString("  try { if (-not (Test-Path -Path '%1\\%2')) { New-Item -Path '%1\\%2' -Force -ErrorAction Stop | Out-Null }; New-ItemProperty -Path '%1\\%2' -Name DohFlags -PropertyType QWord -Value %3 -Force -ErrorAction Stop | Out-Null } catch { $bad = 1 }\n").arg(base, key).arg(flags);
             else if (!k.value("existed").toBool())
-                script += QString("  Remove-Item -Path '%1\\%2' -Recurse -Force -ErrorAction SilentlyContinue\n").arg(base, key);
+                script += QString("  if (Test-Path -Path '%1\\%2') { try { Remove-Item -Path '%1\\%2' -Recurse -Force -ErrorAction Stop } catch { $bad = 1 } }\n").arg(base, key);
         }
         // Her adres ailesi ayrı ayrı: önceden otomatikse (DHCP) otomatiğe, elle girilmişse aynı adreslere döner
-        if (ns4.isEmpty()) script += "  netsh interface ipv4 set dnsservers name=$idx source=dhcp | Out-Null\n";
+        if (ns4.isEmpty()) script += "  netsh interface ipv4 set dnsservers name=$idx source=dhcp | Out-Null; if ($LASTEXITCODE -ne 0) { $bad = 1 }\n";
         else {
-            script += QString("  netsh interface ipv4 set dnsservers name=$idx static %1 primary validate=no | Out-Null\n").arg(ns4[0]);
-            for (int i = 1; i < ns4.size(); ++i) script += QString("  netsh interface ipv4 add dnsservers name=$idx %1 index=%2 validate=no | Out-Null\n").arg(ns4[i]).arg(i + 1);
+            script += QString("  netsh interface ipv4 set dnsservers name=$idx static '%1' primary validate=no | Out-Null; if ($LASTEXITCODE -ne 0) { $bad = 1 }\n").arg(ns4[0]);
+            for (int i = 1; i < ns4.size(); ++i) script += QString("  netsh interface ipv4 add dnsservers name=$idx '%1' index=%2 validate=no | Out-Null; if ($LASTEXITCODE -ne 0) { $bad = 1 }\n").arg(ns4[i]).arg(i + 1);
         }
-        if (ns6.isEmpty()) script += "  netsh interface ipv6 set dnsservers name=$idx source=dhcp | Out-Null\n";
+        if (ns6.isEmpty()) script += "  netsh interface ipv6 set dnsservers name=$idx source=dhcp | Out-Null; if ($v6on -and $LASTEXITCODE -ne 0) { $bad = 1 }\n";
         else {
-            script += QString("  netsh interface ipv6 set dnsservers name=$idx static %1 primary validate=no | Out-Null\n").arg(ns6[0]);
-            for (int i = 1; i < ns6.size(); ++i) script += QString("  netsh interface ipv6 add dnsservers name=$idx %1 index=%2 validate=no | Out-Null\n").arg(ns6[i]).arg(i + 1);
+            script += QString("  netsh interface ipv6 set dnsservers name=$idx static '%1' primary validate=no | Out-Null; if ($v6on -and $LASTEXITCODE -ne 0) { $bad = 1 }\n").arg(ns6[0]);
+            for (int i = 1; i < ns6.size(); ++i) script += QString("  netsh interface ipv6 add dnsservers name=$idx '%1' index=%2 validate=no | Out-Null; if ($v6on -and $LASTEXITCODE -ne 0) { $bad = 1 }\n").arg(ns6[i]).arg(i + 1);
         }
         script += "}\n";
     }
-    script += "Clear-DnsClientCache\n";
+    script += "Clear-DnsClientCache -ErrorAction SilentlyContinue\nexit $bad\n";
 
     QProcess p;
     hide_console(&p);
     p.start(powershell_exe(), powershell_args(script));
-    const bool ok = p.waitForFinished(30000) && p.exitCode() == 0;
+    const bool ok = p.waitForFinished(30000) && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0;
     if (ok) QFile::remove(dns_backup_path());
     return ok;
 }
 
+// Yedek var ama DNS modu gerçekten uygulanmış mı? Gateway'li (Elite Tunel hariç) her kartta: IPv4 DNS'te 1.1.1.1, o kartın DohFlags değeri 1 ve
+// 1.1.1.1 için Cloudflare DoH şablonu aranır. Çıkış: 0 = uygulanmış, 1 = KESİN uygulanmamış (bir kart/şablon/bayrak yanlış), 2 = doğrulanamadı
+// (kart yok/çevrimdışı, kart GUID'i ya da DNS bilgisi okunamadı), 3 = betik hatası. Yalnız 1 geri yüklemeyi tetikler; zaman aşımı (-1), 2 ve 3'te mevcut durum korunur.
+static const char* DNS_VERIFY_SCRIPT = R"PS(
+$ErrorActionPreference = 'SilentlyContinue'
+try {
+    $n = 0; $bad = $false; $unk = $false
+    $d = Get-DnsClientDohServerAddress -ServerAddress '1.1.1.1'
+    if ($null -eq $d) { $bad = $true } elseif ($d.DohTemplate -ne 'https://cloudflare-dns.com/dns-query') { $bad = $true }
+    foreach ($c in Get-NetIPConfiguration | Where-Object { ($_.IPv4DefaultGateway -or $_.IPv6DefaultGateway) -and $_.InterfaceAlias -ne '__TUNNEL_ALIAS__' }) {
+        $n++
+        $guid = (Get-NetAdapter -InterfaceIndex $c.InterfaceIndex).InterfaceGuid
+        $r = Get-DnsClientServerAddress -InterfaceIndex $c.InterfaceIndex -AddressFamily IPv4
+        if (-not $guid -or $null -eq $r) { $unk = $true; continue }
+        if (@($r.ServerAddresses) -notcontains '1.1.1.1') { $bad = $true }
+        $f = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\InterfaceSpecificParameters\$guid\DohInterfaceSettings\Doh\1.1.1.1" -Name DohFlags).DohFlags
+        if ($f -ne 1) { $bad = $true }
+    }
+    if ($n -eq 0) { exit 2 }
+    if ($bad) { exit 1 }
+    if ($unk) { exit 2 }
+    exit 0
+} catch { exit 3 }
+)PS";
+
 void PowerToysDashboard::apply_dns_mode(std::function<void(bool ok, const QString& error)> done) {
-    if (takanosu_dns_mode_active()) { done(true, QString()); return; } // zaten açık; yedeğin üzerine yazma
-    if (!dns_mode_supported()) { done(false, "Şifreli DNS modu Windows 11 gerektirir."); return; }
+    auto fresh = [this, done]() {
+        if (!dns_mode_supported()) { done(false, "Şifreli DNS modu Windows 11 gerektirir."); return; }
 
-    QFile::remove(dns_backup_path());
-    QString script = QString::fromUtf8(DNS_APPLY_SCRIPT);
-    script.replace("__BACKUP_PATH__", QDir::toNativeSeparators(dns_backup_path()).replace("'", "''"));
+        QFile::remove(dns_backup_path());
+        QString script = dns_script_embed_alias(QString::fromUtf8(DNS_APPLY_SCRIPT));
+        script.replace("__BACKUP_PATH__", QDir::toNativeSeparators(dns_backup_path()).replace("'", "''"));
 
-    run_async(powershell_exe(), powershell_args(script), 45000, [done](int, const QString&) {
-        QFile f(dns_backup_path());
-        if (!f.open(QIODevice::ReadOnly)) { done(false, "DNS ayarları uygulanamadı (yedek oluşmadı)."); return; }
-        const QJsonObject backup = QJsonDocument::fromJson(f.readAll()).object();
-        f.close();
+        run_async(powershell_exe(), powershell_args(script), 45000, [done](int, const QString&) {
+            QFile f(dns_backup_path());
+            if (!f.open(QIODevice::ReadOnly)) { done(false, "DNS ayarları uygulanamadı (yedek oluşmadı)."); return; }
+            const QJsonObject backup = QJsonDocument::fromJson(f.readAll()).object();
+            f.close();
 
-        const QString error = backup.isEmpty() ? QString("yedek okunamadı") : backup.value("error").toString();
-        if (!error.isEmpty()) {
-            takanosu_restore_dns(); // yarım kalan değişiklikleri hemen geri al
-            done(false, "DNS ayarlanamadı: " + error);
+            const QString error = backup.isEmpty() ? QString("yedek okunamadı") : backup.value("error").toString();
+            if (!error.isEmpty()) {
+                takanosu_restore_dns(); // yarım kalan değişiklikleri hemen geri al
+                done(false, "DNS ayarlanamadı: " + error);
+                return;
+            }
+            if (backup.value("adapters").toArray().isEmpty()) {
+                // Hiçbir karta dokunulmadı (çevrimdışı: gateway'li kart yok): arayüz yanlışlıkla "şifreli" demesin. Yalnız genel DoH kayıtları eklendi: geri al, yedeği sil.
+                takanosu_restore_dns();
+                done(false, "Şifreli DNS uygulanamadı: etkin bir ağ bağlantısı (varsayılan geçitli kart) yok. Bağlantı gelince yeniden deneyin.");
+                return;
+            }
+            done(true, QString());
+        });
+    };
+    if (!takanosu_dns_mode_active()) { fresh(); return; }
+    // Yedek dosyası var: mod gerçekten açık olabilir (yedeğin üzerine yazma). Ama restore_dns kalıcı hata verip yedeği silemediyse kartlar
+    // çoktan eski DNS'e dönmüştür: yedeğe körü körüne güvenilmez, gerçek durum denetlenir.
+    run_async(powershell_exe(), powershell_args(dns_script_embed_alias(QString::fromUtf8(DNS_VERIFY_SCRIPT))), 15000, [this, done, fresh](int code, const QString&) {
+        if (code == 0) { done(true, QString()); return; } // gerçekten açık
+        if (code != 1) {
+            // Doğrulanamadı (kart yok/çevrimdışı, okuma hatası, zaman aşımı): "uygulanmış" sayma ama gereksiz geri yükleme de yapma, yedeğe dokunma
+            log("DNS", QString("Şifreli DNS durumu doğrulanamadı (kod %1; ağ bağlantısı yok ya da denetim tamamlanamadı). Mevcut DNS ayarlarına dokunulmadı.").arg(code));
+            done(false, "Şifreli DNS durumu doğrulanamadı (ağ bağlantısı yok ya da denetim tamamlanamadı). Mevcut DNS ayarlarına dokunulmadı; bağlantı gelince yeniden deneyin.");
             return;
         }
-        done(true, QString());
+        log("DNS", "DNS yedeği var ama şifreli DNS uygulanmış görünmüyor (önceki geri yükleme eksik kalmış olabilir); önce eski ayarlar geri yükleniyor...");
+        if (!takanosu_restore_dns()) { done(false, "Önceki DNS ayarları tam geri yüklenemedi; şifreli DNS açılamadı. Ayarlar > Ağ > DNS bölümünü kontrol edin."); return; }
+        fresh();
     });
 }
 
@@ -961,12 +1141,16 @@ void PowerToysDashboard::begin_profile(const DpiProfile& profile, std::function<
 // Artık motor doğrudan uygulamanın alt süreci: uygulama kapanınca motor ve WinDivert de kapanır,
 // bilgisayar açılışında kendiliğinden servis olarak çalışıp anti-cheat'lere takılmaz.
 // ==========================================
-void PowerToysDashboard::reapply_engine() {
-    if (is_busy || game_running || active_profile_id.isEmpty()) return;
+// Dönüş: false yalnız motor meşgulken/oyun açıkken uygulanamadıysa (çağıran bayrağı koruyup sonra yeniden dener);
+// uygulanacak motor yoksa (profil yok, DNS modu) yapılacak iş de yoktur: true.
+bool PowerToysDashboard::reapply_engine() {
+    if (active_profile_id.isEmpty()) return true;
+    if (is_busy || game_running) return false;
     const DpiProfile* p = find_profile(active_profile_id);
-    if (!p || p->is_dns) return; // Şifreli DNS modu listeleri kullanmaz
+    if (!p || p->is_dns) return true; // Şifreli DNS modu listeleri kullanmaz
     log("TÜNEL", "Liste değişti, motor aynı profille yeniden başlatılıyor...");
     try_single_profile(active_profile_id);
+    return true;
 }
 
 bool PowerToysDashboard::is_engine_running() const {
@@ -1015,13 +1199,17 @@ bool PowerToysDashboard::start_engine(const DpiProfile& profile, QString* error)
     // Tünel açıksa tünele giden siteler listeden çıkarılmış kopyalar kullanılır
     const QString list_path = QDir::toNativeSeparators(tunnel_filtered_list(shipped_list_path(), "motor-liste.txt"));
     // Kullanıcının eklediği siteler ayrı dosyada; boşsa motora hiç verilmez
-    const QString custom_path = custom_list_has_entries() ? QDir::toNativeSeparators(tunnel_filtered_list(custom_list_path(), "motor-ozel-liste.txt")) : QString();
+    // Ana liste yazılamadıysa (yol boş) özel liste süzülmez: motor zaten başlamayacak, ana liste uyarısı ezilmesin
+    const QString custom_path = (!list_path.isEmpty() && custom_list_has_entries()) ? QDir::toNativeSeparators(tunnel_filtered_list(custom_list_path(), "motor-ozel-liste.txt")) : QString();
+    const QString list_warn = tunnel_take_list_warning();
+    if (!list_warn.isEmpty()) { log("TÜNEL", "⚠️ " + list_warn); emit notify("Tünel Uyarısı", list_warn); }
     const QString zapret_dir = QDir::toNativeSeparators(app_dir + "/zapret");
 
     struct Launch { QString exe; QStringList args; QString workdir; };
     QList<Launch> launches;
 
     if (!QFileInfo::exists(gdpi_exe)) { *error = "GoodbyeDPI motoru bulunamadı (goodbyedpi\\x86_64\\goodbyedpi.exe)."; return false; }
+    if (list_path.isEmpty() && !list_warn.isEmpty()) { *error = list_warn; return false; } // süzülmüş liste yazılamadı (tam mod): asıl sebep bu
     if (!QFileInfo::exists(list_path)) { *error = "Kara liste bulunamadı (goodbyedpi\\turkey-blacklist.txt)."; return false; }
 
     if (profile.is_zapret) {
@@ -1471,9 +1659,8 @@ function T($srv) {
     [ordered]@{ s = "$srv"; ms = $a.ms; ok = $a.ok }
 }
 $res = @()
-foreach ($c in Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway -or $_.IPv6DefaultGateway }) {
+foreach ($c in Get-NetIPConfiguration | Where-Object { ($_.IPv4DefaultGateway -or $_.IPv6DefaultGateway) -and $_.InterfaceAlias -ne '__TUNNEL_ALIAS__' }) {
     $idx = $c.InterfaceIndex
-    if ($c.InterfaceAlias -eq 'Elite Tunel') { continue }
     $guid = (Get-NetAdapter -InterfaceIndex $idx).InterfaceGuid
     $st = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\$guid" -Name NameServer -ErrorAction SilentlyContinue).NameServer
     $st = "$st".Trim([char]0, ' ')
@@ -1526,16 +1713,16 @@ bool takanosu_restore_ipv6_dns() {
     QSettings s(takanosu_settings_path(), QSettings::IniFormat);
     const QStringList guids = s.value("ipv6_dns_fix/guids").toStringList();
     if (guids.isEmpty()) return true;
-    static const QRegularExpression guid_re("^\\{[0-9A-Fa-f-]{36}\\}$");
+    static const QRegularExpression guid_re(QRegularExpression::anchoredPattern("\\{[0-9A-Fa-f-]{36}\\}"));
     QString script = "$ErrorActionPreference = 'Continue'\n";
     for (const QString& g : guids) {
         if (!guid_re.match(g).hasMatch()) continue;
         const QStringList ns6 = safe_ip_list(s.value("ipv6_dns_fix/" + QString(g).remove('{').remove('}')).toString());
-        script += QString("$idx = (Get-NetAdapter | Where-Object { $_.InterfaceGuid -eq '%1' }).ifIndex\nif ($idx) {\n").arg(g);
+        script += dns_script_embed_alias(QString("$idx = (Get-NetAdapter | Where-Object { $_.InterfaceGuid -eq '%1' -and $_.Name -ne '__TUNNEL_ALIAS__' }).ifIndex\nif ($idx) {\n").arg(g));
         if (ns6.isEmpty()) script += "  netsh interface ipv6 set dnsservers name=$idx source=dhcp | Out-Null\n";
         else {
-            script += QString("  netsh interface ipv6 set dnsservers name=$idx static %1 primary validate=no | Out-Null\n").arg(ns6[0]);
-            for (int i = 1; i < ns6.size(); ++i) script += QString("  netsh interface ipv6 add dnsservers name=$idx %1 index=%2 validate=no | Out-Null\n").arg(ns6[i]).arg(i + 1);
+            script += QString("  netsh interface ipv6 set dnsservers name=$idx static '%1' primary validate=no | Out-Null\n").arg(ns6[0]);
+            for (int i = 1; i < ns6.size(); ++i) script += QString("  netsh interface ipv6 add dnsservers name=$idx '%1' index=%2 validate=no | Out-Null\n").arg(ns6[i]).arg(i + 1);
         }
         script += "}\n";
     }
@@ -1568,7 +1755,7 @@ void PowerToysDashboard::util_ipv6_dns_check() {
         return;
     }
     log("ARAÇLAR", "IPv6 DNS kontrolü başladı (yaklaşık 10-30 sn)...");
-    run_async(powershell_exe(), powershell_args(IPV6_DNS_CHECK_SCRIPT), 90000, [this](int, const QString& out) {
+    run_async(powershell_exe(), powershell_args(dns_script_embed_alias(QString::fromUtf8(IPV6_DNS_CHECK_SCRIPT))), 90000, [this](int, const QString& out) {
         const QList<Ipv6DnsIssue> res = parse_ipv6_dns_check(out);
         if (res.isEmpty()) { log("HATA", "IPv6 DNS kontrolü sonuç vermedi."); return; }
         QStringList bad_aliases;
@@ -1605,7 +1792,7 @@ void PowerToysDashboard::util_ipv6_dns_check() {
         box.exec();
 
         if (btn_fix && box.clickedButton() == btn_fix) {
-            static const QRegularExpression guid_re("^\\{[0-9A-Fa-f-]{36}\\}$");
+            static const QRegularExpression guid_re(QRegularExpression::anchoredPattern("\\{[0-9A-Fa-f-]{36}\\}"));
             QString script = "$ErrorActionPreference = 'Continue'\n";
             QStringList guids = s.value("ipv6_dns_fix/guids").toStringList();
             for (const Ipv6DnsIssue& r : res) {
@@ -1615,9 +1802,9 @@ void PowerToysDashboard::util_ipv6_dns_check() {
                     // Önceki elle girilmiş IPv6 DNS yedeklenir (boş = otomatik/DHCP)
                     s.setValue("ipv6_dns_fix/" + QString(r.guid).remove('{').remove('}'), safe_ip_list(r.static6).join(','));
                 }
-                script += QString("$idx = (Get-NetAdapter | Where-Object { $_.InterfaceGuid -eq '%1' }).ifIndex\n").arg(r.guid);
-                script += QString("if ($idx) { netsh interface ipv6 set dnsservers name=$idx static %1 primary validate=no | Out-Null; "
-                                  "netsh interface ipv6 add dnsservers name=$idx %2 index=2 validate=no | Out-Null }\n").arg(IPV6_FIX_SERVERS[0], IPV6_FIX_SERVERS[1]);
+                script += dns_script_embed_alias(QString("$idx = (Get-NetAdapter | Where-Object { $_.InterfaceGuid -eq '%1' -and $_.Name -ne '__TUNNEL_ALIAS__' }).ifIndex\n").arg(r.guid));
+                script += QString("if ($idx) { netsh interface ipv6 set dnsservers name=$idx static '%1' primary validate=no | Out-Null; "
+                                  "netsh interface ipv6 add dnsservers name=$idx '%2' index=2 validate=no | Out-Null }\n").arg(IPV6_FIX_SERVERS[0], IPV6_FIX_SERVERS[1]);
             }
             script += "Clear-DnsClientCache\n";
             s.setValue("ipv6_dns_fix/guids", guids);
@@ -1645,7 +1832,30 @@ void PowerToysDashboard::util_fast_dns() {
     });
 }
 
+// Tünel açıkken ağ sıfırlama araçları tüneli (sanal kart, rota, DNS) bozabilir: kullanıcıdan açık onay alınır.
+// Tünel kapalıysa (varsayılan) hiçbir şey sorulmaz, davranış değişmez. Yalnız ayara bakılır (tünel yardımcıları başka pakette).
+static bool confirm_if_tunnel_active(QWidget* parent, const QString& tool_name, const QString& detail) {
+    if (!QSettings(takanosu_settings_path(), QSettings::IniFormat).value("tunnel_enabled", false).toBool()) return true;
+    QMessageBox box(parent);
+    box.setWindowTitle(tool_name);
+    box.setStyleSheet("QMessageBox { background-color: #1a1a1a; } QLabel { color: #e0e0e0; font-family: 'Segoe UI Variable'; font-size: 13px; } "
+                      "QPushButton { background-color: #333333; color: white; border-radius: 8px; padding: 8px 18px; font-family: 'Segoe UI Variable'; font-weight: bold; border: 1px solid #555555; min-width: 110px; } "
+                      "QPushButton:hover { background-color: #444444; }");
+    box.setText("⚠️ Tünel şu an açık.");
+    box.setInformativeText(detail + "\n\nDevam edersen tünel bağlantısı kopabilir; önce Tünel sayfasından kapatman önerilir. Yine de devam edilsin mi?");
+    QPushButton* btn_go = box.addButton("Yine de devam et", QMessageBox::AcceptRole);
+    QPushButton* btn_cancel = box.addButton("Vazgeç", QMessageBox::RejectRole);
+    box.setDefaultButton(btn_cancel);
+    box.exec();
+    return box.clickedButton() == btn_go;
+}
+
 void PowerToysDashboard::util_restart_adapter() {
+    if (!confirm_if_tunnel_active(this, "Ağ Adaptörünü Yenile",
+            "IP adresi bırakılıp yeniden alınacak (ipconfig /release /renew). Tünelin sanal kartı ve rotaları bozulabilir.")) {
+        log("ARAÇLAR", "Ağ adaptörü yenileme tünel açık olduğu için iptal edildi.");
+        return;
+    }
     log_console->appendPlainText("");
     log("ARAÇLAR", "Ağ Adaptörünüz yenileniyor (İnternetiniz anlık kopabilir)...");
     run_async(sys_tool("ipconfig.exe"), { "/release" }, 30000, [this](int, const QString&) {
@@ -1756,6 +1966,11 @@ void PowerToysDashboard::util_safe_net_check() {
 }
 
 void PowerToysDashboard::util_winsock_reset() {
+    if (!confirm_if_tunnel_active(this, "Winsock Sıfırla",
+            "Winsock ve IP yığını sıfırlanacak (netsh winsock reset / int ip reset). Tünelin ağ ayarları silinebilir ve yeniden başlatma gerekebilir.")) {
+        log("ARAÇLAR", "Winsock sıfırlama tünel açık olduğu için iptal edildi.");
+        return;
+    }
     log_console->appendPlainText("");
     log("ARAÇLAR", "Winsock (Ağ Katalogu) sıfırlanıyor...");
     run_async(sys_tool("netsh.exe"), { "winsock", "reset" }, 30000, [this](int, const QString&) {
@@ -2093,7 +2308,8 @@ static QSet<QString> running_processes() {
     return procs;
 }
 
-static QString find_anticheat_game(const QSet<QString>& procs) {
+// Yerleşik anti-cheat başlatıcı/oyun exe tablosu (exe adı -> görünen ad). find_anticheat_game ve tunnel_game_process_names ortak kullanır.
+static const QMap<QString, QString>& anticheat_game_table() {
     // Sadece oyun çalışırken açık olan süreçler.
     // Valorant (Vanguard) bilerek YOK: test edildi, Vanguard WinDivert'i engellemiyor; kalkan oyunda açık kalabilir.
     static const QMap<QString, QString> games = {
@@ -2110,6 +2326,36 @@ static QString find_anticheat_game(const QSet<QString>& procs) {
         { "easyanticheat.exe", "Easy Anti-Cheat korumalı oyun" }, { "easyanticheat_eos.exe", "Easy Anti-Cheat korumalı oyun" },
         { "beservice.exe", "BattlEye korumalı oyun" }, { "beservice_x64.exe", "BattlEye korumalı oyun" },
     };
+    return games;
+}
+
+// Tam tünelde doğrudan çıkacak oyun süreçleri (anti-cheat tünel/sanal karttan hoşlanmaz): Oyunlarım exe'leri + yerleşik anti-cheat exe'leri.
+// Her ad ^[A-Za-z0-9._ -]{1,64}\.exe$ ile doğrulanır (ayar dosyası kullanıcı yazabilir), özgün harfler KORUNUR, tekilleştirilir.
+// sing-box process_name eşleşmesinin büyük/küçük harf duyarlılığı 1.14.3'te doğrulanmalı: küçük harfli kopya build_full'da eklenir (tunel_config.h).
+// Paket B bunu ConfigOptions.direct_processes'e ekler.
+static QStringList tunnel_game_process_names() {
+    static const QRegularExpression name_re("^[A-Za-z0-9._ -]{1,64}\\.exe$");
+    QStringList candidates;
+    for (const GameRule& r : load_game_rules()) candidates << r.exes;
+    for (auto it = anticheat_game_table().constBegin(); it != anticheat_game_table().constEnd(); ++it) candidates << it.key();
+    QStringList out;
+    for (const QString& c : candidates) {
+        const QString e = c.trimmed();
+        if (!name_re.match(e).hasMatch()) continue;
+        if (!out.contains(e, Qt::CaseInsensitive)) out << e;
+    }
+    return out;
+}
+
+// Ayar: tunnel_game_pause = "direct" (varsayılan: oyun süreçleri doğrudan) | "pause" | "off". Bilinmeyen değer -> "direct".
+static QString tunnel_game_pause_mode() {
+    const QString v = QSettings(takanosu_settings_path(), QSettings::IniFormat).value("tunnel_game_pause", "direct").toString().trimmed().toLower();
+    if (v == "pause" || v == "off") return v;
+    return "direct";
+}
+
+static QString find_anticheat_game(const QSet<QString>& procs) {
+    const QMap<QString, QString>& games = anticheat_game_table();
 
     QString found;
     const bool faceit_running = procs.contains("faceitclient.exe") || procs.contains("faceitservice.exe");
@@ -2295,6 +2541,8 @@ void PowerToysDashboard::reset_game_state() {
 // Aktif profil artık çalışmıyorsa (ağ/ISS değişti, laptop başka Wi-Fi'ye bağlandı) kendiliğinden yeni profil arar.
 // ==========================================
 void PowerToysDashboard::health_check() {
+    // Tam tünelde test_dpi_bypass'ın Discord uçları varsayılan doğrudan listede olduğundan (bkz. test_dpi_bypass notu)
+    // Nöbetçi tünel yüzünden yanlış alarm vermez; ek koşul eklenmedi.
     if (is_busy || game_running || st_in_app || active_profile_id.isEmpty() || is_self_test()) return;
     const int gen = scan_generation;
 
@@ -2356,7 +2604,7 @@ void PowerToysDashboard::util_diagnostic_report() {
     // Önce IPv6 DNS ölçülür (profil testleri interneti kesip açtığı için ondan önce); sonuç raporun sonuna eklenir
     if (takanosu_dns_mode_active()) { st_ipv6_lines = QStringList{ "Şifreli DNS modu açıktı, ölçülmedi." }; run_self_test(dir + "/tani_raporu.txt"); return; }
     log("TANI", "IPv6 DNS ölçülüyor...");
-    run_async(powershell_exe(), powershell_args(IPV6_DNS_CHECK_SCRIPT), 90000, [this, dir](int, const QString& out) {
+    run_async(powershell_exe(), powershell_args(dns_script_embed_alias(QString::fromUtf8(IPV6_DNS_CHECK_SCRIPT))), 90000, [this, dir](int, const QString& out) {
         st_ipv6_lines.clear();
         for (const Ipv6DnsIssue& r : parse_ipv6_dns_check(out)) {
             st_ipv6_lines << r.lines;
@@ -2565,6 +2813,7 @@ void TheTakanosu_Elite::setupUi() {
     stacked_widget->addWidget(create_stats_page());
     stacked_widget->addWidget(create_tools_page());
     stacked_widget->addWidget(create_tunnel_page());
+    tunnel_reconcile_on_startup();
 
     sidebar = new QFrame(body_widget);
     sidebar->setObjectName("Sidebar");
@@ -3753,7 +4002,32 @@ TheTakanosu_Elite::~TheTakanosu_Elite() {
     if (dashboard_widget) dashboard_widget->stop_engine(true);
     // Tünel kuralları (NRPT) bilerek kalır: tünel açık bırakıldıysa uygulama kapalıyken listedeki siteler
     // Türkiye IP'siyle açılmaz, sonraki açılışta tünel kendiliğinden geri gelir.
-    if (tunnel_proc) { tunnel_stopping = true; tunnel_proc->kill(); tunnel_proc->waitForFinished(2000); }
+    // sing-box ölmeden önce NRPT .54'e geri alınır (.53 sahipsiz kalıp kuralın hedefi olmasın). Başarısız olsa da süreç iş nesnesiyle ölür: sonuç yok sayılır.
+    if (tunnel_proc) {
+        tunnel_stopping = true;
+        tunnel_dns_back_to_failclosed(2000, 1, 4000, false); // kapanış uzun donmasın: kısa sınırlar; kuyruk askıda kalır (yıkıcıda yeni betik başlamasın)
+        tunnel_proc->kill();
+        tunnel_proc->waitForFinished(2000);
+    }
+    // Yıkıcıda koşan NRPT betiği (tünel süreci olsun olmasın) ÖLDÜRÜLMEDEN beklenir (8 sn; sonra da öldürülmez, ayrılır): sil-sonra-ekle yarıda kalırsa catch-all kaybolur.
+    // Sıra önemli: 1) askı + nesil artışı (bekleme içinde senkron yayılan finished geri çağrıları yeni betik başlatmasın / zincir kurmasın),
+    // 2) koşan betiği kısa bekle, 3) EN SONDA kuyruğu at (bekleme sırasında geri çağrılar kuyruğa iş eklemiş olabilir).
+    nrpt_paused = true;
+    ++tunnel_generation;
+    // 8 sn: tek NRPT betiği (ekle + sil) normalde 1-3 sn, yavaş makinede daha uzun. Betik bu sürede bitmezse ÖLDÜRÜLMEZ: QProcess nesnesi
+    // this'ten ayrılır (setParent(nullptr)), böylece yıkıcı çocuk nesneleri silerken ~QProcess betiği öldürmez; betik arka planda biter,
+    // nesne finished'da deleteLater ile silinir (olay döngüsü yoksa süreç çıkışında sızar: zararsız). Kill-switch betiği ekle-sonra-sil
+    // olduğundan yarıda kalsa da catch-all durur; yarıda kalan sil-sonra-ekle (Whitelist/kapalı dallar) ise kuralları eksik bırakabilir, bu kabul edilmiştir.
+    if (!nrpt_wait_idle(8000) && nrpt_cur) {
+        QProcess* ps = nrpt_cur;
+        nrpt_cur = nullptr;
+        nrpt_cur_catchall = false;
+        ps->disconnect(this); // this'e bağlı geri çağrılar (finish lambdası) yıkıcıdan sonra çalışmasın
+        ps->setParent(nullptr);
+        QObject::connect(ps, &QProcess::finished, ps, &QObject::deleteLater);
+        QObject::connect(ps, &QProcess::errorOccurred, ps, [ps](QProcess::ProcessError e) { if (e == QProcess::FailedToStart) ps->deleteLater(); });
+    }
+    nrpt_queue.clear();
 }
 
 // ==========================================
@@ -4231,78 +4505,11 @@ void TheTakanosu_Elite::edit_game_rule(int row) {
 // sing-box bu adlara sahte IP (198.18.x) verir; yalnız o aralık "Elite Tunel" sanal ağ kartına yönlenir ve WireGuard ile
 // yurt dışına çıkar. Oyunlar ve diğer her şey sing-box'a hiç uğramaz, ping değişmez.
 // Kural kalıcıdır: sing-box çalışmıyorsa listedeki siteler hiç çözülmez, yani Türkiye IP'siyle açılmaz (kill switch).
+// TAM MOD (tunnel_mode=full): tüm trafik tünele girer (TUN varsayılan rotayı alır), doğrudan listedekiler tüneli atlar.
+// Alan adı başına NRPT kuralı yoktur; tünel kartının DNS'i sing-box'ta yakalanır. Kill-switch açıksa DNS düzeyinde catch-all NRPT
+// ("." -> 127.0.0.53) kurulur: sing-box ölürse DNS çözümü kesilir (paket düzeyinde değil; WFP kapsam dışı).
 // ==========================================
-// Tünel bağlantısı: WireGuard .conf (Proton, Mullvad...) ya da vless:// (kullanıcının kendi sunucusu, Reality)
-struct WgConf {
-    bool ok = false; QString error, private_key, peer_key, host, name; int port = 0; QStringList addresses;
-    bool vless = false; QString uuid, flow, sni, fingerprint, public_key, short_id;
-};
-
-static WgConf parse_wg_conf(const QString& path) {
-    WgConf c;
-    QFile f(path);
-    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) { c.error = "Dosya açılamadı."; return c; }
-    QString section;
-    QTextStream in(&f);
-    while (!in.atEnd()) {
-        const QString line = in.readLine().trimmed();
-        if (line.startsWith('[')) { section = line.toLower(); continue; }
-        if (line.startsWith('#')) {
-            // Proton gibi sağlayıcılar sunucu adını [Peer] altına yorum olarak yazar (# NL-FREE#15)
-            if (section == "[peer]" && c.name.isEmpty()) c.name = line.mid(1).trimmed();
-            continue;
-        }
-        const int eq = line.indexOf('=');
-        if (eq < 0) continue;
-        const QString key = line.left(eq).trimmed().toLower();
-        const QString val = line.mid(eq + 1).trimmed();
-        if (section == "[interface]" && key == "privatekey") c.private_key = val;
-        else if (section == "[interface]" && key == "address") { for (const QString& a : val.split(',')) if (!a.trimmed().isEmpty()) c.addresses << a.trimmed(); }
-        else if (section == "[peer]" && key == "publickey") c.peer_key = val;
-        else if (section == "[peer]" && key == "endpoint") {
-            const int colon = val.lastIndexOf(':');
-            if (colon > 0) { c.host = val.left(colon).remove('[').remove(']'); c.port = val.mid(colon + 1).toInt(); }
-        }
-    }
-    static const QRegularExpression key_re("^[A-Za-z0-9+/]{42,43}=?$");
-    if (!key_re.match(c.private_key).hasMatch() || !key_re.match(c.peer_key).hasMatch()) c.error = "Anahtarlar okunamadı. Bu bir WireGuard .conf dosyası mı?";
-    else if (c.host.isEmpty() || c.port <= 0 || c.port > 65535) c.error = "Sunucu adresi (Endpoint) okunamadı.";
-    else if (c.addresses.isEmpty()) c.error = "Tünel adresi (Address) okunamadı.";
-    else c.ok = true;
-    if (c.name.isEmpty()) c.name = c.host;
-    return c;
-}
-
-// vless://UUID@sunucu:443?security=reality&sni=...&pbk=...&sid=...&flow=xtls-rprx-vision&fp=chrome#ad
-static WgConf parse_vless_url(const QString& text) {
-    WgConf c;
-    c.vless = true;
-    const QUrl u(text.trimmed());
-    const QUrlQuery q(u);
-    static const QRegularExpression uuid_re("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$");
-    static const QRegularExpression key_re("^[A-Za-z0-9_-]{43}$");
-    static const QRegularExpression sid_re("^[0-9a-fA-F]{0,16}$");
-    static const QRegularExpression host_re("^[A-Za-z0-9.:-]{1,253}$");
-    c.uuid = u.userName();
-    c.host = u.host();
-    c.port = u.port(443);
-    c.sni = q.queryItemValue("sni");
-    c.public_key = q.queryItemValue("pbk");
-    c.short_id = q.queryItemValue("sid");
-    c.flow = q.queryItemValue("flow");
-    c.fingerprint = q.queryItemValue("fp").isEmpty() ? QString("chrome") : q.queryItemValue("fp");
-    c.name = u.fragment(QUrl::FullyDecoded).trimmed();
-    if (u.scheme() != "vless") c.error = "Bağlantı vless:// ile başlamalı.";
-    else if (q.queryItemValue("security") != "reality") c.error = "Şimdilik yalnız Reality (security=reality) destekleniyor.";
-    else if (!uuid_re.match(c.uuid).hasMatch()) c.error = "UUID okunamadı.";
-    else if (!host_re.match(c.host).hasMatch() || c.port <= 0 || c.port > 65535) c.error = "Sunucu adresi okunamadı.";
-    else if (!key_re.match(c.public_key).hasMatch() || !sid_re.match(c.short_id).hasMatch() || !valid_domain(c.sni)) c.error = "Reality bilgileri (pbk/sid/sni) okunamadı.";
-    else if (!c.flow.isEmpty() && c.flow != "xtls-rprx-vision") c.error = "Desteklenmeyen flow: " + c.flow;
-    else c.ok = true;
-    if (c.name.isEmpty()) c.name = c.host;
-    return c;
-}
-
+// WgConf, parse_wg_conf, parse_vless_url ve build_singbox_config tunel_config.h içinde (ad alanı tunel)
 // Etkin bağlantı: vless dosyası varsa o, yoksa WireGuard .conf
 static WgConf load_tunnel_conf() {
     QFile f(tunnel_vless_path());
@@ -4311,90 +4518,56 @@ static WgConf load_tunnel_conf() {
     return parse_wg_conf(conf);
 }
 
-static QByteArray build_singbox_config(const WgConf& c, const QStringList& domains) {
-    const QJsonArray dom = QJsonArray::fromStringList(domains);
-    QJsonObject dns{
-        { "servers", QJsonArray{
-            QJsonObject{ { "type", "fakeip" }, { "tag", "fake" }, { "inet4_range", "198.18.0.0/15" }, { "inet6_range", "fc00::/18" } },
-            // Gerçek adresler tünelin içinden (şifreli DNS ile) çözülür; ISS bu sorguları göremez
-            QJsonObject{ { "type", "https" }, { "tag", "tunnel-dns" }, { "server", "1.1.1.1" }, { "detour", "wg" } } } },
-        { "rules", QJsonArray{ QJsonObject{ { "domain_suffix", dom }, { "server", "fake" } } } },
-        { "final", "tunnel-dns" },
-        { "strategy", "ipv4_only" },
-    };
-    QJsonArray tun_addr{ "172.19.0.1/30", "fdfe:dcba:9876::1/126" };
-    QJsonArray inbounds{
-        QJsonObject{ { "type", "tun" }, { "tag", "tun-in" }, { "interface_name", "Elite Tunel" }, { "address", tun_addr },
-                     { "auto_route", true }, { "strict_route", false },
-                     { "route_address", QJsonArray{ "198.18.0.0/15", "fc00::/18" } }, { "stack", "gvisor" } },
-        QJsonObject{ { "type", "direct" }, { "tag", "dns-in" }, { "listen", "127.0.0.53" }, { "listen_port", 53 } },
-    };
-    QJsonObject peer{ { "address", c.host }, { "port", c.port }, { "public_key", c.peer_key },
-                      { "allowed_ips", QJsonArray{ "0.0.0.0/0", "::/0" } }, { "persistent_keepalive_interval", 25 } };
-    QJsonObject wg{ { "type", "wireguard" }, { "tag", "wg" }, { "system", false }, { "mtu", 1420 },
-                    { "address", QJsonArray::fromStringList(c.addresses) }, { "private_key", c.private_key },
-                    { "peers", QJsonArray{ peer } } };
-    QJsonObject route{
-        { "rules", QJsonArray{
-            QJsonObject{ { "inbound", "dns-in" }, { "action", "hijack-dns" } },
-            // Windows tünel kartına da DNS sunucusu (172.19.0.2) atanıyor; oraya düşen sorgular cevapsız kalırsa
-            // tüm siteler 12 sn bekliyordu. Kart DNS'i ayrıca siliniyor, buraya düşen olursa da cevaplanıyor.
-            QJsonObject{ { "ip_cidr", QJsonArray{ "172.19.0.2/32", "fdfe:dcba:9876::2/128" } }, { "port", 53 }, { "action", "hijack-dns" } },
-            // Tünelden geçmeyecek programlar: YouTube veri merkezi IP'lerinden gelen yt-dlp isteklerini "bot musun?" diye
-            // engelliyor (Ghost Engine/mpv şarkıları açamıyordu, 2026-10-13). Bunlar ev IP'sinden doğrudan çıkar.
-            QJsonObject{ { "process_name", QJsonArray{ "yt-dlp.exe", "mpv.exe", "ffmpeg.exe" } }, { "outbound", "direct" } },
-            // sing-box 1.12+: tünele yollamadan önce alan adı açıkça çözülmeli
-            QJsonObject{ { "domain_suffix", dom }, { "action", "resolve" }, { "server", "tunnel-dns" }, { "strategy", "ipv4_only" } },
-            QJsonObject{ { "domain_suffix", dom }, { "outbound", "wg" } } } },
-        { "final", "direct" },
-        { "auto_detect_interface", true },
-        { "find_process", true },
-        { "default_domain_resolver", "tunnel-dns" },
-    };
-    // Not: tünel çıkışının etiketi her iki türde de "wg" (DNS ve yönlendirme kuralları ona bakıyor)
-    QJsonArray outbounds{ QJsonObject{ { "type", "direct" }, { "tag", "direct" } } };
-    QJsonArray endpoints;
-    if (c.vless) {
-        QJsonObject vless{ { "type", "vless" }, { "tag", "wg" }, { "server", c.host }, { "server_port", c.port }, { "uuid", c.uuid },
-            { "tls", QJsonObject{ { "enabled", true }, { "server_name", c.sni },
-                                  { "utls", QJsonObject{ { "enabled", true }, { "fingerprint", c.fingerprint } } },
-                                  { "reality", QJsonObject{ { "enabled", true }, { "public_key", c.public_key }, { "short_id", c.short_id } } } } } };
-        if (!c.flow.isEmpty()) vless["flow"] = c.flow;
-        outbounds.append(vless);
+// Mod'a göre sing-box yapılandırma seçenekleri. geoip_missing: GeoIP ayarı açık ama yerel .srs dosyası yoksa true (kural eklenmez).
+static tunel::ConfigOptions tunnel_config_options(bool* geoip_missing = nullptr) {
+    tunel::ConfigOptions o;
+    o.mod = tunnel_mode();
+    o.killswitch = tunnel_killswitch();
+    if (o.mod == tunel::Mod::Full) {
+        o.domains = tunnel_direct_domains();
+        QStringList procs{ "yt-dlp.exe", "mpv.exe", "ffmpeg.exe", "Discord.exe" };
+        // Oyun/anti-cheat süreçleri tünele girmesin ("direct" varsayılan; "pause"/"off" gelecek faz)
+        if (tunnel_game_pause_mode() == "direct") procs << tunnel_game_process_names();
+        procs << tunnel_direct_processes_user();
+        o.direct_processes = tunel::sanitize_processes(procs);
+        o.direct_cidrs = tunnel_direct_cidrs_user();
+        if (tunnel_geoip_tr()) {
+            // Yerel kural dosyası (uzak rule-set yok); sing-box çalışma klasörü tunnel/ olduğu için yol rules/geoip-tr.srs
+            if (QFileInfo::exists(tunnel_dir() + "/rules/geoip-tr.srs")) o.geoip_tr = true;
+            else if (geoip_missing) *geoip_missing = true;
+        }
+    } else {
+        o.domains = tunnel_domains_with_check();
     }
-    else endpoints.append(wg);
-    QJsonObject root{
-        { "log", QJsonObject{ { "level", "warn" } } },
-        { "dns", dns }, { "inbounds", inbounds }, { "outbounds", outbounds },
-        { "route", route },
-    };
-    if (!endpoints.isEmpty()) root["endpoints"] = endpoints;
-    // Sahte IP ↔ alan adı eşleşmesi diske yazılır: tünel yeniden başlayınca tarayıcının önbellekteki 198.18.x
-    // adresleri boşa düşmesin (yoksa site açılmıyor; 2026-10-13'te TikTok'ta yaşandı)
-    root["experimental"] = QJsonObject{ { "cache_file", QJsonObject{ { "enabled", true }, { "path", "cache.db" }, { "store_fakeip", true } } } };
-    return QJsonDocument(root).toJson(QJsonDocument::Indented);
+    return o;
 }
 
-static QString nrpt_script(const QStringList& domains) {
-    QString s;
-    if (!domains.isEmpty()) {
-        // Tünel kartının DNS sunucusunu sil (kart birkaç saniye içinde oluşur)
-        s += "for ($i = 0; $i -lt 20 -and -not (Get-NetAdapter -Name 'Elite Tunel' -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 500 }; "
-             "Set-DnsClientServerAddress -InterfaceAlias 'Elite Tunel' -ResetServerAddresses -ErrorAction SilentlyContinue; ";
+// Kaldırma/temizlik: yalnız {app}\\tunnel altındaki sing-box'ı kapatır (PowerShell açmadan; soğuk PowerShell başlatması yavaş)
+static void kill_own_singbox() {
+    const QString prefix = QDir::toNativeSeparators(QCoreApplication::applicationDirPath() + "/tunnel/").toLower();
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    PROCESSENTRY32W e = {};
+    e.dwSize = sizeof(e);
+    if (Process32FirstW(snap, &e)) {
+        do {
+            if (QString::fromWCharArray(e.szExeFile).compare("sing-box.exe", Qt::CaseInsensitive) != 0) continue;
+            HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, e.th32ProcessID);
+            if (!h) continue;
+            wchar_t buf[MAX_PATH * 2];
+            DWORD n = MAX_PATH * 2;
+            if (QueryFullProcessImageNameW(h, 0, buf, &n) && QString::fromWCharArray(buf, n).toLower().startsWith(prefix)) TerminateProcess(h, 1);
+            CloseHandle(h);
+        } while (Process32NextW(snap, &e));
     }
-    s += QString("$c='%1'; Get-DnsClientNrptRule | Where-Object { $_.Comment -eq $c } | ForEach-Object { Remove-DnsClientNrptRule -Name $_.Name -Force }; ").arg(TUNNEL_NRPT_COMMENT);
-    for (const QString& d : domains) {
-        if (!valid_domain(d)) continue; // alan adı betiğe girmeden doğrulanır
-        s += QString("Add-DnsClientNrptRule -Namespace '.%1','%1' -NameServers '127.0.0.53' -Comment $c | Out-Null; ").arg(d);
-    }
-    s += "Clear-DnsClientCache";
-    return s;
+    CloseHandle(snap);
 }
 
 bool takanosu_tunnel_cleanup() {
+    kill_own_singbox();
     QProcess p;
     p.start(powershell_exe(), powershell_args(nrpt_script({})));
-    return p.waitForFinished(30000) && p.exitCode() == 0;
+    return p.waitForFinished(30000) && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0;
 }
 
 #ifndef WDA_EXCLUDEFROMCAPTURE
@@ -4419,6 +4592,64 @@ static void style_tunnel_button(QPushButton* b, bool dark, bool primary) {
     else b->setStyleSheet(dark
         ? "QPushButton { background-color: #333333; color: #e0e0e0; border-radius: 6px; font-family: 'Segoe UI Variable'; font-size: 13px; font-weight: bold; border: 1px solid #444444; } QPushButton:hover { background-color: #6a1b9a; color: white; }"
         : "QPushButton { background-color: #f0f0f0; color: #1a1a1a; border-radius: 6px; font-family: 'Segoe UI Variable'; font-size: 13px; font-weight: bold; border: 1px solid #aaaaaa; } QPushButton:hover { background-color: #6a1b9a; color: white; }");
+}
+
+// Moda göre kullanıcıya görünen metinler (Whitelist metinleri eski sürümle birebir aynı)
+static QString tunnel_intro_text(tunel::Mod m) {
+    if (m == tunel::Mod::Full)
+        return "Tüm internet trafiğin bir WireGuard tünelinden (ya da kendi sunucundan) yurt dışına çıkar; yalnız aşağıdaki \"Doğrudan Çıkacak Siteler\", "
+               "Oyunlarım'daki oyunlar ve yt-dlp/mpv gibi araçlar doğrudan bağlanır. Tünelden geçen her şeyde ping artabilir.\n"
+               "Ücretsiz bağlantı dosyası için: Proton VPN → Downloads → WireGuard configuration (rehber GitHub sayfasında).";
+    return "Seçtiğin siteler (Instagram, TikTok, YouTube, X...) bir WireGuard tünelinden yurt dışına çıkar; platformlar seni Türkiye'den bağlanıyor görmez. "
+           "Oyunlar ve diğer her şey doğrudan bağlanır, ping değişmez.\n"
+           "Ücretsiz bağlantı dosyası için: Proton VPN → Downloads → WireGuard configuration (rehber GitHub sayfasında).";
+}
+
+static QString tunnel_warn_text(tunel::Mod m) {
+    if (m == tunel::Mod::Full)
+        return "⚠️ Koruma: Tünel koparsa ya da Elite kapanırsa, kill-switch kapalıysa internet doğrudan (Türkiye IP'nle) devam eder; "
+               "açıksa yeni bağlantılar DNS düzeyinde kesilir (tam koruma değildir: IP adresiyle bağlanan programlar etkilenmeyebilir). "
+               "Normale dönmek için tüneli buradan kapat. Tarayıcında \"Güvenli DNS\" açıksa kapat ya da \"Sistem varsayılanı\" seç; yoksa doğrudan liste düzgün çalışmayabilir.";
+    return "⚠️ Koruma: Tünel açıkken Elite kapanırsa ya da tünel koparsa listedeki siteler hiç açılmaz (Türkiye IP'n sızmasın diye). "
+           "Normale dönmek için tüneli buradan kapat. Tarayıcında \"Güvenli DNS\" açıksa kapat ya da \"Sistem varsayılanı\" seç; yoksa tarayıcı tüneli atlayabilir.";
+}
+
+static QString tunnel_list_title_text(tunel::Mod m) {
+    return m == tunel::Mod::Full ? "🌐 Doğrudan Çıkacak Siteler" : "🌐 Tünelden Geçecek Siteler";
+}
+
+static QString tunnel_list_desc_text(tunel::Mod m) {
+    if (m == tunel::Mod::Full)
+        return "Bu siteler tünele girmez, normal bağlantınla (Türkiye IP'nle) açılır. Alan adını yaz (www olmadan); alt alan adları da otomatik dahil olur. "
+               "\"tr\" girdisi .tr uzantılı tüm siteleri kapsar; ancak doğrudan listedeki bir alanı gömen her site gerçek IP'ni görebilir, .tr girdisi bunu herkese açar. Bankaların, ödeme sitelerinin ve yurt dışı IP'yi reddeden hizmetlerin burada olmalı. "
+               "Discord ve ipinfo.io'yu kaldırma: Elite'in DPI testi ve ISS tespiti bunlarla yapılıyor, tünele girerse test yanılır.";
+    return "Alan adını yaz (www olmadan). Alt alan adları da otomatik dahil olur. Discord'u şimdilik ekleme: Elite'in DPI testi Discord'la yapılıyor, tünele girerse test yanılır.";
+}
+
+// Tam tünel ilk kez seçilirken bir kez gösterilir; onay verilmezse mod değişmez
+static bool confirm_full_tunnel(QWidget* parent, bool dark) {
+    QMessageBox box(parent);
+    box.setWindowTitle("Her Şey Tünelden");
+    box.setStyleSheet(dark
+        ? "QMessageBox { background-color: #1a1a1a; } QLabel { color: #e0e0e0; font-family: 'Segoe UI Variable'; font-size: 13px; } "
+          "QPushButton { background-color: #333333; color: white; border-radius: 8px; padding: 8px 18px; font-family: 'Segoe UI Variable'; font-weight: bold; border: 1px solid #555555; min-width: 110px; } "
+          "QPushButton:hover { background-color: #6a1b9a; }"
+        : "QMessageBox { background-color: #f5f5f5; } QLabel { color: #1a1a1a; font-family: 'Segoe UI Variable'; font-size: 13px; } "
+          "QPushButton { background-color: #e0e0e0; color: #1a1a1a; border-radius: 8px; padding: 8px 18px; font-family: 'Segoe UI Variable'; font-weight: bold; border: 1px solid #aaaaaa; min-width: 110px; } "
+          "QPushButton:hover { background-color: #6a1b9a; color: white; }");
+    box.setText("⚠️ Tam tünel modunu açmak üzeresin.");
+    box.setInformativeText(
+        "• Tüm internet trafiğin VPN sunucusundan geçer: oyunlarda ve görüntülü görüşmelerde ping artar, hız sunucuna bağlı kalır.\n\n"
+        "• VPN koparsa ya da Elite kapanırsa: kill-switch kapalıysa (varsayılan) internet doğrudan, Türkiye IP'nle devam eder. "
+        "Açıksa yeni bağlantılar DNS düzeyinde kesilir; bu paket düzeyinde tam bir kill-switch değildir, IP adresiyle bağlanan programlar ve açık bağlantılar etkilenmeyebilir.\n\n"
+        "• Oyunlar, bankalar ve yurt dışı IP'yi reddeden siteler doğrudan çıkmalı. Varsayılan liste Discord'u, .tr uzantılı siteleri ve bazı Türk banka/hizmetlerini içerir; "
+        "kendi bankanı \"Doğrudan Çıkacak Siteler\" listesinde, oyunlarını Oyunlarım'da olduğundan emin ol.\n\n"
+        "Devam edilsin mi?");
+    QPushButton* btn_yes = box.addButton("Evet, her şeyi tünele al", QMessageBox::AcceptRole);
+    QPushButton* btn_no = box.addButton("Vazgeç", QMessageBox::RejectRole);
+    box.setDefaultButton(btn_no);
+    box.exec();
+    return box.clickedButton() == btn_yes;
 }
 
 QWidget* TheTakanosu_Elite::create_tunnel_page() {
@@ -4451,10 +4682,9 @@ QWidget* TheTakanosu_Elite::create_tunnel_page() {
         return l;
     };
 
-    QVBoxLayout* l1 = make_block("🔐 Bağlantı",
-        "Seçtiğin siteler (Instagram, TikTok, YouTube, X...) bir WireGuard tünelinden yurt dışına çıkar; platformlar seni Türkiye'den bağlanıyor görmez. "
-        "Oyunlar ve diğer her şey doğrudan bağlanır, ping değişmez.\n"
-        "Ücretsiz bağlantı dosyası için: Proton VPN → Downloads → WireGuard configuration (rehber GitHub sayfasında).");
+    const tunel::Mod mode0 = tunnel_mode();
+    QVBoxLayout* l1 = make_block("🔐 Bağlantı", tunnel_intro_text(mode0));
+    tunnel_intro = tunnel_descs.last();
     tunnel_conf_label = new QLabel();
     tunnel_conf_label->setWordWrap(true);
     l1->addWidget(tunnel_conf_label);
@@ -4481,15 +4711,44 @@ QWidget* TheTakanosu_Elite::create_tunnel_page() {
     tunnel_status = new QLabel();
     tunnel_status->setWordWrap(true);
     l1->addWidget(tunnel_status);
-    QLabel* warn = new QLabel("⚠️ Koruma: Tünel açıkken Elite kapanırsa ya da tünel koparsa listedeki siteler hiç açılmaz (Türkiye IP'n sızmasın diye). "
-                              "Normale dönmek için tüneli buradan kapat. Tarayıcında \"Güvenli DNS\" açıksa kapat ya da \"Sistem varsayılanı\" seç; yoksa tarayıcı tüneli atlayabilir.");
+    QLabel* warn = new QLabel(tunnel_warn_text(mode0));
     warn->setWordWrap(true);
     l1->addWidget(warn);
     tunnel_descs << warn;
+    tunnel_warn_label = warn;
     layout->addWidget(tunnel_blocks.last());
 
-    QVBoxLayout* l2 = make_block("🌐 Tünelden Geçecek Siteler",
-        "Alan adını yaz (www olmadan). Alt alan adları da otomatik dahil olur. Discord'u şimdilik ekleme: Elite'in DPI testi Discord'la yapılıyor, tünele girerse test yanılır.");
+    // Mod seçimi: varsayılan (ayar yoksa) eski davranış, yalnız listedeki siteler tünelden
+    QVBoxLayout* lm = make_block("🧭 Tünel Modu",
+        "Yalnız listedeki siteler: seçtiğin siteler tünelden çıkar, geri kalan her şey doğrudan bağlanır. "
+        "Her şey tünelden: tüm trafik tünele girer, yalnız \"Doğrudan Çıkacak Siteler\" listesi doğrudan bağlanır. İki listen ayrı saklanır.");
+    tunnel_mode_combo = new QComboBox();
+    tunnel_mode_combo->addItem("Yalnız listedeki siteler tünelden");
+    tunnel_mode_combo->addItem("Her şey tünelden, listedekiler doğrudan");
+    tunnel_mode_combo->setFixedHeight(38);
+    tunnel_mode_combo->setCursor(Qt::PointingHandCursor);
+    tunnel_mode_combo->setCurrentIndex(mode0 == tunel::Mod::Full ? 1 : 0);
+    lm->addWidget(tunnel_mode_combo);
+    tunnel_killswitch_row = new QWidget();
+    tunnel_killswitch_row->setStyleSheet("background: transparent;");
+    QHBoxLayout* ks_l = new QHBoxLayout(tunnel_killswitch_row);
+    ks_l->setContentsMargins(0, 0, 0, 0);
+    ks_l->setSpacing(12);
+    tunnel_killswitch_check = new QCheckBox("Kill-switch: tünel koparsa interneti kes");
+    tunnel_killswitch_check->setCursor(Qt::PointingHandCursor);
+    tunnel_killswitch_check->setChecked(tunnel_killswitch());
+    QLabel* ks_note = new QLabel("(DNS düzeyinde, tam değil: IP adresiyle bağlanan programlar ve açık bağlantılar kesilmeyebilir)");
+    ks_note->setWordWrap(true);
+    tunnel_descs << ks_note;
+    ks_l->addWidget(tunnel_killswitch_check);
+    ks_l->addWidget(ks_note, 1);
+    lm->addWidget(tunnel_killswitch_row);
+    tunnel_killswitch_row->setVisible(mode0 == tunel::Mod::Full);
+    layout->addWidget(tunnel_blocks.last());
+
+    QVBoxLayout* l2 = make_block(tunnel_list_title_text(mode0), tunnel_list_desc_text(mode0));
+    tunnel_list_title = tunnel_titles.last();
+    tunnel_list_desc = tunnel_descs.last();
     tunnel_list = new QListWidget();
     tunnel_list->setFixedHeight(220);
     l2->addWidget(tunnel_list);
@@ -4520,21 +4779,34 @@ QWidget* TheTakanosu_Elite::create_tunnel_page() {
         tunnel_status->setText("✅ Kendi sunucun eklendi: " + c.name);
         reload_tunnel_ui();
         // Tünel açık olarak ayarlıysa (ör. eski kurulumdan kalan ayar) ama bağlantı olmadığı için kurulamadıysa şimdi başlat
-        if (tunnel_proc || tunnel_enabled()) start_tunnel();
+        if (tunnel_proc || tunnel_enabled()) { tunnel_engine_dirty = true; start_tunnel(); } // bağlantı değişti: motor listesinden çıkarılan sunucu adı da değişir
     });
 
+    // Liste düğmeleri yalnız etkin modun listesini yönetir (Whitelist: tünelden geçecekler, Full: doğrudan çıkacaklar)
     auto save_domains = [this](const QStringList& d) {
-        QSettings(takanosu_settings_path(), QSettings::IniFormat).setValue("tunnel_domains", d);
+        tunnel_set_list_for_mode(tunnel_mode(), d); // süzülüp (sanitize) ayara yazılır
         reload_tunnel_ui();
-        if (tunnel_proc) { stop_tunnel(false); start_tunnel(); } // yeni listeyle yeniden kur
+        if (tunnel_proc) { tunnel_engine_dirty = true; if (stop_tunnel(false)) start_tunnel(); } // yeni listeyle yeniden kur; motor listesi de yenilenir
+        else if (tunnel_enabled() && dashboard_widget) dashboard_widget->reapply_engine(); // süreç yok ama ayar açık: motor listesi yine de güncellensin
     };
     connect(btn_add, &QPushButton::clicked, this, [this, save_domains]() {
-        QString d = tunnel_input->text().trimmed().toLower();
-        d.remove(QRegularExpression("^https?://")); d.remove(QRegularExpression("/.*$"));
-        if (d.startsWith("www.")) d = d.mid(4);
-        if (!valid_domain(d)) { tunnel_status->setText("⚠️ Geçersiz alan adı: " + tunnel_input->text()); return; }
-        QStringList list = tunnel_domains();
-        if (!list.contains(d)) list << d;
+        const tunel::Mod m = tunnel_mode();
+        const QString d = tunel::normalize_domain_input(tunnel_input->text());
+        // "tr" (tüm .tr) yalnız doğrudan listede anlamlı; tünel listesine eklenmez
+        if (!tunel::valid_entry(d) || (d == "tr" && m != tunel::Mod::Full)) {
+            tunnel_status->setText("⚠️ Geçersiz alan adı: " + tunnel_input->text());
+            return;
+        }
+        // ifconfig.co'nun kendisi, alt alanı (api.ifconfig.co) ve ebeveyni: kayıtta sessizce silinirdi, burada açıkça reddedilir
+        if (m == tunel::Mod::Full && tunnel_is_check_domain_related(d)) {
+            tunnel_status->setText("⚠️ " + tunel::check_domain() + " (ve alt/üst alan adları) tünel çıkışını ölçmek için kullanılıyor, doğrudan listeye eklenemez.");
+            return;
+        }
+        QStringList list = tunnel_list_for_mode(m);
+        if (!list.contains(d)) {
+            if (list.size() >= 2000) { tunnel_status->setText("⚠️ Liste dolu (en fazla 2000 site)."); return; }
+            list << d;
+        }
         tunnel_input->clear();
         save_domains(list);
     });
@@ -4542,11 +4814,47 @@ QWidget* TheTakanosu_Elite::create_tunnel_page() {
     connect(btn_del, &QPushButton::clicked, this, [this, save_domains]() {
         QListWidgetItem* it = tunnel_list->currentItem();
         if (!it) return;
-        QStringList list = tunnel_domains();
-        list.removeAll(it->text());
+        const QString text = it->text(); // reload_tunnel_ui listeyi temizler: öğe silinmeden önce metni al
+        QStringList list = tunnel_list_for_mode(tunnel_mode());
+        list.removeAll(text);
         save_domains(list);
     });
-    connect(btn_reset, &QPushButton::clicked, this, [save_domains]() { save_domains(default_tunnel_domains()); });
+    // "Varsayılan" yalnız etkin modun listesini sıfırlar; diğer modun listesi olduğu gibi kalır
+    connect(btn_reset, &QPushButton::clicked, this, [save_domains]() { save_domains(tunnel_default_list_for_mode(tunnel_mode())); });
+
+    connect(tunnel_mode_combo, qOverload<int>(&QComboBox::activated), this, [this](int idx) {
+        const tunel::Mod want = idx == 1 ? tunel::Mod::Full : tunel::Mod::Whitelist;
+        if (want == tunnel_mode()) return;
+        if (want == tunel::Mod::Full && !tunnel_full_ack()) {
+            const bool dark = QSettings(takanosu_settings_path(), QSettings::IniFormat).value("is_dark_theme", true).toBool();
+            if (!confirm_full_tunnel(this, dark)) { reload_tunnel_ui(); return; } // onay yok: seçici eski moda döner
+            tunnel_set_full_ack();
+        }
+        tunnel_set_mode(want); // iki liste de ayrı saklanır, mod değişince silinmez
+        reload_tunnel_ui();
+        tunnel_status->setText(want == tunel::Mod::Full
+            ? "Mod: her şey tünelden, listedeki siteler doğrudan."
+            : "Mod: yalnız listedeki siteler tünelden.");
+        if (tunnel_proc) { tunnel_engine_dirty = true; if (stop_tunnel(false)) start_tunnel(); } // yeni modla yeniden kur
+        else if (tunnel_enabled()) {
+            // Ayar açık ama süreç yok (pes edilmiş / sing-box başlamıyor): eski modun NRPT kuralları (ör. catch-all) DNS'i kesmesin
+            tunnel_engine_dirty = true;
+            run_nrpt(nrpt_script({}), false, nullptr);
+            tunnel_restarts = 0;
+            start_tunnel();
+        }
+    });
+
+    connect(tunnel_killswitch_check, &QCheckBox::clicked, this, [this](bool on) {
+        tunnel_set_killswitch(on);
+        // DNS kuralı (NRPT) tünel kurulurken eklenir/silinir: çalışan tam tünel yeniden kurulur
+        if (tunnel_proc && tunnel_mode() == tunel::Mod::Full) { if (stop_tunnel(false)) start_tunnel(); }
+        else if (!tunnel_proc && tunnel_enabled() && tunnel_mode() == tunel::Mod::Full) {
+            // Süreç yok: yeni ayarla yeniden dene. Başlayamazsa start_tunnel: kill-switch açıkken catch-all'u kurar ve adresi tutar (fail-closed), kapalıyken NRPT'yi temizler.
+            tunnel_restarts = 0;
+            start_tunnel();
+        }
+    });
 
     connect(btn_import, &QPushButton::clicked, this, [this]() {
         const QString path = QFileDialog::getOpenFileName(this, "WireGuard yapılandırması seç",
@@ -4560,13 +4868,13 @@ QWidget* TheTakanosu_Elite::create_tunnel_page() {
         QFile::remove(tunnel_vless_path()); // artık WireGuard kullanılacak
         tunnel_status->setText("✅ Bağlantı içe aktarıldı: " + c.name);
         reload_tunnel_ui();
-        if (tunnel_proc || tunnel_enabled()) start_tunnel();
+        if (tunnel_proc || tunnel_enabled()) { tunnel_engine_dirty = true; start_tunnel(); } // bağlantı değişti: motor listesinden çıkarılan sunucu adı da değişir
     });
 
     connect(btn_tunnel_toggle, &QPushButton::clicked, this, [this]() {
         if (tunnel_proc) stop_tunnel(true);
-        else if (tunnel_enabled() && !load_tunnel_conf().ok) stop_tunnel(true); // bağlantısız "açık" ayarı kapat
-        else start_tunnel();                                                    // kapalıysa ya da çalışmıyorsa (yeniden) kur
+        else if (tunnel_enabled()) stop_tunnel(true); // "açık" ayarlı ama çalışmıyor (pes edilmiş, bağlantı yok, motor başlamıyor): kapat, DNS kurallarını sil
+        else start_tunnel();                          // kapalıysa kur
     });
 
     reload_tunnel_ui();
@@ -4578,7 +4886,7 @@ QWidget* TheTakanosu_Elite::create_tunnel_page() {
         auto waited = std::make_shared<int>(0);
         QTimer* t = new QTimer(this);
         connect(t, &QTimer::timeout, this, [this, t, waited]() {
-            if (dashboard_widget && dashboard_widget->busy() && ++*waited < 60) return;
+            if (dashboard_widget && dashboard_widget->busy() && ++*waited < tunnel_startup_wait_seconds()) return; // tam modda kısa: tüm trafik tünele bağlı
             t->deleteLater();
             tunnel_pending = false;
             if (!tunnel_proc && tunnel_enabled()) start_tunnel();
@@ -4603,8 +4911,24 @@ QWidget* TheTakanosu_Elite::create_tunnel_page() {
 
 void TheTakanosu_Elite::reload_tunnel_ui() {
     if (!tunnel_list) return;
+    const tunel::Mod mode = tunnel_mode();
     tunnel_list->clear();
-    tunnel_list->addItems(tunnel_domains());
+    tunnel_list->addItems(tunnel_list_for_mode(mode));
+    // Etkin moda göre metinler ve denetimler (erken dönüşten önce güncellenmeli)
+    if (tunnel_mode_combo) {
+        const QSignalBlocker block(tunnel_mode_combo);
+        tunnel_mode_combo->setCurrentIndex(mode == tunel::Mod::Full ? 1 : 0);
+    }
+    if (tunnel_killswitch_check) {
+        const QSignalBlocker block(tunnel_killswitch_check);
+        tunnel_killswitch_check->setChecked(tunnel_killswitch());
+    }
+    if (tunnel_killswitch_row) tunnel_killswitch_row->setVisible(mode == tunel::Mod::Full);
+    if (tunnel_intro) tunnel_intro->setText(tunnel_intro_text(mode));
+    if (tunnel_warn_label) tunnel_warn_label->setText(tunnel_warn_text(mode));
+    if (tunnel_list_title) tunnel_list_title->setText(tunnel_list_title_text(mode));
+    if (tunnel_list_desc) tunnel_list_desc->setText(tunnel_list_desc_text(mode));
+    tunnel_input->setPlaceholderText(mode == tunel::Mod::Full ? "Örn: bankam.com" : "Örn: reddit.com");
     const WgConf c = load_tunnel_conf();
     tunnel_conf_label->setText(c.ok ? QString("Bağlantı: <b>%1</b>").arg(c.name.toHtmlEscaped()) : QString("Bağlantı: <i>henüz yok</i> — .conf içe aktar ya da kendi sunucunun vless:// bağlantısını yapıştır."));
     const bool on = tunnel_enabled();
@@ -4614,7 +4938,7 @@ void TheTakanosu_Elite::reload_tunnel_ui() {
     const bool broken = on && !running && !tunnel_pending;
     btn_tunnel_toggle->setText(on && running ? "🛡️ Tünel AÇIK (kapatmak için tıkla)"
                                : on && tunnel_pending ? "⏳ Tünel başlatılıyor..."
-                               : broken ? (c.ok ? "⚠️ Tünel çalışmıyor — yeniden başlatmak için tıkla" : "⚠️ Tünel açık ayarlı ama bağlantı yok — kapatmak için tıkla")
+                               : broken ? (c.ok ? "⚠️ Tünel çalışmıyor — kapatmak için tıkla" : "⚠️ Tünel açık ayarlı ama bağlantı yok — kapatmak için tıkla")
                                : "Tüneli Aç");
     btn_tunnel_toggle->setEnabled(on || c.ok);
     if (btn_tunnel_qr) btn_tunnel_qr->setEnabled(c.ok);
@@ -4708,22 +5032,315 @@ void TheTakanosu_Elite::apply_tunnel_theme(bool is_dark) {
     tunnel_input->setStyleSheet(QString("QLineEdit { background-color: %1; color: %2; border: 1px solid %3; border-radius: 6px; padding-left: 10px; font-family: 'Segoe UI Variable'; font-size: 14px; } QLineEdit:focus { border: 1px solid #6a1b9a; }")
         .arg(is_dark ? "#1a1a1a" : "#f5f5f5", is_dark ? "white" : "#333333", is_dark ? "#444444" : "#cccccc"));
     for (QPushButton* b : tunnel_btns) style_tunnel_button(b, is_dark, false);
+    if (tunnel_mode_combo) tunnel_mode_combo->setStyleSheet(is_dark
+        ? "QComboBox { background-color: #333333; color: white; border-radius: 6px; padding-left: 15px; border: 1px solid #444444; font-family: 'Segoe UI Variable'; font-size: 13px; font-weight: 500; } QComboBox:hover { background-color: #3a3a3a; border: 1px solid #555555; } QComboBox::drop-down { border: none; width: 30px; }"
+        : "QComboBox { background-color: #f9f9f9; color: #1a1a1a; border-radius: 6px; padding-left: 15px; border: 1px solid #aaaaaa; font-family: 'Segoe UI Variable'; font-size: 13px; font-weight: 500; } QComboBox:hover { background-color: #e0e0e0; border: 1px solid #888888; } QComboBox::drop-down { border: none; width: 30px; }");
+    if (tunnel_killswitch_check) tunnel_killswitch_check->setStyleSheet(QString(
+        "QCheckBox { color: %1; font-family: 'Segoe UI Variable'; font-size: 14px; font-weight: 600; spacing: 10px; background: transparent; } "
+        "QCheckBox::indicator { width: 16px; height: 16px; border-radius: 4px; border: 1px solid %2; background: %3; } "
+        "QCheckBox::indicator:checked { background: #6a1b9a; border: 1px solid #8e24aa; } "
+        "QCheckBox:disabled { color: #777777; }").arg(is_dark ? "#e0e0e0" : "#1a1a1a", is_dark ? "#666666" : "#999999", is_dark ? "#333333" : "#ffffff"));
     reload_tunnel_ui();
 }
 
-void TheTakanosu_Elite::start_tunnel() {
-    const WgConf c = load_tunnel_conf();
-    if (!c.ok) { tunnel_status->setText("⚠️ Önce bir bağlantı ekle (WireGuard .conf ya da vless://). " + c.error); return; }
-    const QString exe = tunnel_dir() + "/sing-box.exe";
-    if (!QFileInfo::exists(exe)) { tunnel_status->setText("⚠️ Tünel motoru bulunamadı (tunnel\\sing-box.exe). Uygulamayı yeniden kurun."); return; }
-    if (tunnel_proc) stop_tunnel(false);
+// NRPT betiklerini sıraya koyar: art arda gelen stop/start çağrılarında PowerShell süreçleri birbirini ezmez.
+// done(exit_code): betik bitince (ya da başlatılamayınca: -1) sırayla çağrılır.
+void TheTakanosu_Elite::run_nrpt(const QString& script, bool adds_catchall, std::function<void(int)> done, bool dns_flip, bool front) {
+    NrptJob job;
+    job.script = script;
+    job.done = done;
+    job.dns_flip = dns_flip;
+    job.adds_catchall = adds_catchall; // betik metninden değil, nrpt_script parametrelerinden (tunel::nrpt_adds_catchall) türetilir
+    if (front) nrpt_queue.prepend(job); else nrpt_queue.append(job);
+    if (!nrpt_running) nrpt_next();
+}
 
-    const QStringList domains = tunnel_domains_with_check();
-    QSaveFile cfg(tunnel_dir() + "/config.json");
-    if (!cfg.open(QIODevice::WriteOnly) || cfg.write(build_singbox_config(c, domains)) < 0 || !cfg.commit()) {
-        tunnel_status->setText("⚠️ Tünel ayarı yazılamadı.");
+void TheTakanosu_Elite::nrpt_next() {
+    if (nrpt_paused || nrpt_queue.isEmpty()) { nrpt_running = false; return; }
+    nrpt_running = true;
+    const NrptJob job = nrpt_queue.takeFirst();
+    if (job.dns_flip) tunnel_dns_flip_pending = true; // betik başlıyor: kural .53'e dönmüş olabilir, stop/çökme .54'e geri almalı
+    QProcess* ps = new QProcess(this);
+    hide_console(ps);
+    nrpt_cur = ps;
+    nrpt_cur_catchall = job.adds_catchall;
+    auto finished = std::make_shared<bool>(false);
+    auto finish = [this, ps, job, finished](int code) {
+        if (*finished) return;
+        *finished = true;
+        ps->deleteLater();
+        if (nrpt_cur == ps) { nrpt_cur = nullptr; nrpt_cur_catchall = false; }
+        if (job.done) job.done(code);
+        nrpt_next();
+    };
+    connect(ps, &QProcess::finished, this, [finish](int code, QProcess::ExitStatus status) {
+        finish(status == QProcess::NormalExit ? code : -1);
+    });
+    connect(ps, &QProcess::errorOccurred, this, [finish](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) finish(-1);
+    });
+    QTimer::singleShot(90000, ps, [ps]() { if (ps->state() != QProcess::NotRunning) ps->kill(); }); // takılan betik kuyruğu kilitlemesin
+    // Çıktısı okunmuyor: boru dolup betiği (ayrılan süreç dahil) bloklamasın diye null cihaza yönlendirilir
+    ps->setStandardOutputFile(QProcess::nullDevice());
+    ps->setStandardErrorFile(QProcess::nullDevice());
+    ps->start(powershell_exe(), powershell_args(job.script));
+}
+
+void TheTakanosu_Elite::nrpt_resume() {
+    nrpt_paused = false;
+    if (!nrpt_running) nrpt_next();
+}
+
+// Koşan NRPT betiği varsa onu ÖLDÜRMEDEN (sil-sonra-ekle yarıda kalırsa catch-all kaybolur) en çok ms bekler. finished sinyali bu bekleme
+// içinde senkron yayılır (nrpt_cur sıfırlanır; kuyruk askıdaysa yeni iş başlamaz). true: artık koşan betik yok.
+bool TheTakanosu_Elite::nrpt_wait_idle(int ms) {
+    if (nrpt_running && nrpt_cur) {
+        QProcess* cur = nrpt_cur;
+        cur->waitForFinished(ms);
+    }
+    return !(nrpt_running && nrpt_cur);
+}
+
+bool TheTakanosu_Elite::nrpt_catchall_queued() const {
+    if (nrpt_running && nrpt_cur && nrpt_cur_catchall) return true; // koşan iş de sayılır
+    for (const NrptJob& j : nrpt_queue) if (j.adds_catchall) return true;
+    return false;
+}
+
+// Görünür uyarı: durum etiketi + tepsi bildirimi (tam modda sessiz doğrudana düşme olmasın)
+void TheTakanosu_Elite::tunnel_warn(const QString& text) {
+    if (tunnel_status) tunnel_status->setText("⚠️ " + text);
+    if (dashboard_widget) dashboard_widget->log_event("TÜNEL", text);
+    if (tray_icon) tray_icon->showMessage("Tünel Uyarısı", text, QSystemTrayIcon::Warning, 10000);
+}
+
+// 127.0.0.54:53'ü tam mod + kill-switch süresince kesintisiz tutar. Tutulamazsa (başka süreç almış) false: çağıran catch-all KURMAZ.
+bool TheTakanosu_Elite::tunnel_hold_dns() {
+    if (dns_holder().hold()) return true;
+    tunnel_warn("127.0.0.54:53 uygulama tarafından tutulamadı (başka bir süreç kullanıyor olabilir). Kill-switch uygulanamıyor: DNS'i güvenle kesemem, bu adrese yönlenen DNS ele geçirilebilirdi.");
+    return false;
+}
+
+void TheTakanosu_Elite::tunnel_release_dns() { dns_holder().release(); }
+
+// .54 tutucuyu yalnız kill-switch artık istenmiyorsa bırakır. Çağıran, catch-all NRPT kuralının silindiğini (betik çıkış kodu 0) doğrulamış olmalı:
+// kural silinmeden bırakılırsa .54 sahipsiz kalıp DNS'i ele geçirilebilir hâle gelirdi.
+void TheTakanosu_Elite::tunnel_release_dns_if_unneeded() {
+    if (tunnel_mode() == tunel::Mod::Full && tunnel_killswitch() && tunnel_enabled()) return; // bu arada kill-switch yeniden istendi
+    // Kuyrukta catch-all'u .54'e EKLEYEN bir iş varsa bırakılmaz: iş çalışınca kural .54'e bakar ve adres sahipsiz kalırdı. O işin kendi
+    // geri çağrısı (ya da sonraki silme işi) kararı yeniden verir.
+    if (nrpt_catchall_queued()) return;
+    tunnel_release_dns();
+}
+
+// Senkron PowerShell: en çok `attempts` deneme, her biri en çok `timeout_ms`. Başarı: çıkış kodu 0.
+static bool run_ps_sync(const QString& script, int attempts, int timeout_ms) {
+    for (int i = 0; i < attempts; ++i) {
+        QProcess p;
+        hide_console(&p);
+        p.start(powershell_exe(), powershell_args(script));
+        if (!p.waitForFinished(timeout_ms)) { p.kill(); p.waitForFinished(2000); continue; }
+        if (p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0) return true; // çökme/öldürülme başarı sayılmaz
+    }
+    return false;
+}
+
+// NRPT .53'e (sing-box) bakıyor ya da bakıyor olabilirse (.53 çevirme betiği sıradaydı/çalışıyordu) catch-all'u .54'e geri alır, komut BAŞARILI
+// olana dek bekler. Amaç: sing-box ölünce .53 sahipsiz kalır; hiçbir NRPT kuralı o anda .53'e bakmasın. false dönerse çağıran sing-box'ı ÖLDÜRMEMELİ.
+// Sıra (tüm NRPT yazımları tek seri akıştan geçer; senkron yazım yalnız kuyruk askıdayken ve koşan betik yokken yapılır):
+//   1) ++tunnel_generation: bekleme sırasında senkron yayılan finished geri çağrıları "eski nesil" görür (tunnel_dns_live=true yapmaz, izlemeyi başlatmaz)
+//   2) kuyruk askıya alınır (nrpt_next yeni iş başlatmaz); kuyruktaki .53 çevirmeleri silinir
+//   3) YALNIZ .53'e bakıyor olabilirse (canlı ya da çevirme betiği başlamış): koşan betik ÖLDÜRÜLMEZ (sil-sonra-ekle yarıda kalırsa catch-all kaybolur: sızıntı),
+//      bitmesi beklenir; bitmezse false (senkron yazım koşan betikle yarışırdı, yazılmaz)
+//   4) senkron .54 betiği yazılır (çıkış kodu 0 doğrulanır)
+//   5) resume ise kuyruk devam eder; değilse çağıran (stop_tunnel yedeği, yıkıcı) nrpt_resume / kuyruk temizliğini kendisi yapar
+// Bekleme sınırlı (varsayılan: koşan betik 25 sn, sonra 2 deneme x 12 sn; normalde 1-3 sn).
+bool TheTakanosu_Elite::tunnel_dns_back_to_failclosed(int wait_ms, int attempts, int ps_ms, bool resume) {
+    ++tunnel_generation;
+    nrpt_paused = true;
+    for (int i = nrpt_queue.size() - 1; i >= 0; --i) if (nrpt_queue[i].dns_flip) nrpt_queue.removeAt(i);
+    const bool needs = tunnel_dns_live || tunnel_dns_flip_pending;
+    bool ok = true;
+    if (needs) {
+        ok = nrpt_wait_idle(wait_ms);
+        if (ok) {
+            ok = run_ps_sync(dns_holder().held() ? nrpt_script({}, true, true) : nrpt_script({}), attempts, ps_ms);
+            if (ok) { tunnel_dns_live = false; tunnel_dns_flip_pending = false; }
+        }
+    }
+    if (resume) nrpt_resume();
+    return ok;
+}
+
+// NRPT'yi canlı sing-box'a (.53) çevirmek ancak .53'ün sahibi sing-box'sa (PID, UDP VE TCP tablosu) güvenlidir. Yabancı süreç ya da
+// doğrulanamama: catch-all .54'te kalır (kesik) ve görünür uyarı verilir. Çevirmeden sonra bir kez daha doğrulanır.
+void TheTakanosu_Elite::tunnel_verify_dns(int gen, int tries) {
+    if (gen != tunnel_generation || !tunnel_proc) return;
+    const DWORD pid = static_cast<DWORD>(tunnel_proc->processId());
+    if (loopback_dns_owned_by(0x7F000035UL, pid)) {
+        run_nrpt(nrpt_script({}, true, true, tunel::kDnsInAddr), tunel::nrpt_adds_catchall(true, true), [this, gen, pid](int code) {
+            const bool stale = gen != tunnel_generation || !tunnel_proc;
+            const bool ks_now = tunnel_mode() == tunel::Mod::Full && tunnel_killswitch() && tunnel_enabled();
+            if (stale) {
+                // Betik sıradayken sing-box gitti: NRPT .53'e çevrilmiş olabilir, hemen .54'e geri al (ayar kapandıysa dokunma: kaldırma betiği sırada)
+                if (ks_now) run_nrpt(nrpt_script({}, true, true), tunel::nrpt_adds_catchall(true, true), nullptr);
+                return;
+            }
+            if (code == 0 && loopback_dns_owned_by(0x7F000035UL, pid)) { tunnel_dns_live = true; tunnel_after_dns_ready(); return; }
+            // Çeviri sonrası doğrulama tutmadı ya da betik başarısız: .54'e dön
+            run_nrpt(nrpt_script({}, true, true), tunel::nrpt_adds_catchall(true, true), [this, gen](int c) { if (c == 0 && gen == tunnel_generation) tunnel_dns_flip_pending = false; });
+            tunnel_warn("Tünelin DNS'i doğrulanamadı (127.0.0.53:53'ü yalnız sing-box tutmuyor ya da kural yazılamadı). DNS güvenlik için 127.0.0.54'te kesik tutuluyor. Tüneli kapatabilirsin; 53. portu kullanan başka bir uygulama (Docker, Hyper-V, WSL, ICS) varsa onu kapatıp yeniden dene.");
+            tunnel_after_dns_ready();
+        }, true); // dns_flip: stop/çökme bu betiği (sıradaysa siler, koşuyorsa bekler) .54 dönüşünde hesaba katar
         return;
     }
+    if (tries >= 40) {
+        tunnel_warn("127.0.0.53:53'ü sing-box tutmuyor ya da başka bir süreç de 53. portu dinliyor (Docker, Hyper-V, WSL, İnternet Bağlantı Paylaşımı olabilir; 20 sn beklendi). DNS güvenlik için 127.0.0.54'te kesik tutuluyor. Tüneli kapatabilirsin; o uygulamayı kapatıp tüneli yeniden aç.");
+        tunnel_after_dns_ready();
+        return;
+    }
+    QTimer::singleShot(500, this, [this, gen, tries]() { tunnel_verify_dns(gen, tries + 1); });
+}
+
+// DNS hazır (ya da kill-switch yok): motor listesini gerekirse yeniden uygula, çıkış izlemesini başlat
+void TheTakanosu_Elite::tunnel_after_dns_ready() {
+    if (tunnel_engine_dirty && tunnel_enabled() && dashboard_widget) {
+        if (dashboard_widget->reapply_engine()) tunnel_engine_dirty = false;
+    }
+    if (!tunnel_monitor) {
+        tunnel_monitor = new QTimer(this);
+        tunnel_monitor->setSingleShot(true);
+        connect(tunnel_monitor, &QTimer::timeout, this, &TheTakanosu_Elite::check_tunnel_exit);
+    }
+    tunnel_monitor->start(4000);
+}
+
+// Motor listesini yeniden uygular; motor meşgulse (oyun/profil geçişi) ertelenir ve en çok `tries` kez, 10 sn arayla yeniden dener.
+// Tek bir üye zamanlayıcı kullanılır (start() yeniden başlatır): çağrılar birikmez. Ayar kapalıyken (ilk açılış) hiçbir şey yapmaz.
+void TheTakanosu_Elite::tunnel_reapply_engine_soon(int tries) {
+    if (!dashboard_widget || !tunnel_enabled()) return;
+    if (dashboard_widget->reapply_engine()) { tunnel_engine_dirty = false; if (tunnel_reapply_timer) tunnel_reapply_timer->stop(); return; }
+    tunnel_engine_dirty = true;
+    if (tries <= 0) return;
+    if (!tunnel_reapply_timer) {
+        tunnel_reapply_timer = new QTimer(this);
+        tunnel_reapply_timer->setSingleShot(true);
+        connect(tunnel_reapply_timer, &QTimer::timeout, this, [this]() { if (tunnel_engine_dirty) tunnel_reapply_engine_soon(tunnel_reapply_tries); });
+    }
+    tunnel_reapply_tries = tries - 1;
+    tunnel_reapply_timer->start(10000);
+}
+
+// Açılışta (tunnel_reconcile_on_startup): tünel kapalıyken etiketli NRPT kuralı kalmış olabilir (çökme, kaldırıcı çalışmadan silinme).
+// Kural sing-box'a yönlendirir; sing-box yoksa (özellikle catch-all '.' kuralıyla) tüm DNS çözümü kesilir. Yalnız tünel ayarı kapalıyken temizlenir.
+void TheTakanosu_Elite::tunnel_reconcile_on_startup() {
+    if (is_self_test() || tunnel_proc) return;
+    const bool exe_ok = QFileInfo::exists(tunnel_dir() + "/sing-box.exe");
+    if (tunnel_enabled()) {
+        // Ayar açık ama motor dosyası yok: start_tunnel hiç kurulamaz, kalmış NRPT kuralları (özellikle catch-all) DNS'i kesmesin
+        if (!exe_ok) {
+            // Bilerek kill-switch'e bakılmaz (fail-open): sing-box.exe yoksa tünel hiç kurulamaz, catch-all kuralı korumak yalnız DNS'i
+            // sonsuza dek keserdi ve kullanıcı düğmeyle de düzeltemezdi. Uyarı görünür olur.
+            run_nrpt(nrpt_script({}), false, nullptr);
+            tunnel_engine_unfiltered_ref() = true; // trafik doğrudan çıkıyor: motor listesi süzülmeden uygulanır
+            tunnel_forced_open_ref() = true;        // açılıştaki start_tunnel'ın bail'i NRPT'ye yeniden dokunmasın (kill-switch "korunuyor" demesin)
+            tunnel_engine_dirty = true;
+            tunnel_reapply_engine_soon(30);
+            tunnel_warn("Tünel ayarı açık ama tunnel\\sing-box.exe bulunamadı; DNS kuralları temizlendi, trafik tünelsiz çıkıyor. Uygulamayı yeniden kur ya da tüneli kapat.");
+        }
+        // Motor dosyası var: açılıştaki start_tunnel kuralları kendisi yeniler. O zamana dek önceki oturumdan kalmış kill-switch
+        // catch-all'u .53'e (sing-box yok) bakıyor olabilir: .54'ü tut ve kuralı .54'e al. .54 tutulamazsa catch-all hiç kalmasın (fail-open + uyarı).
+        if (exe_ok && tunnel_mode() == tunel::Mod::Full && tunnel_killswitch()) {
+            if (tunnel_hold_dns()) run_nrpt(nrpt_script({}, true, true), tunel::nrpt_adds_catchall(true, true), nullptr);
+            else run_nrpt(nrpt_script({}), false, nullptr);
+        }
+        return;
+    }
+    if (!exe_ok) return; // tünel hiç kurulmamış
+    run_nrpt(nrpt_script({}), false, nullptr);
+}
+
+void TheTakanosu_Elite::start_tunnel() {
+    // Erken dönüşler (bağlantı yok, motor yok, yapılandırma yazılamadı, süreç başlamadı). Tam modda:
+    //  - Açılışta sing-box.exe yoksa fail-open zaten uygulandı (reconcile): yalnız durum etiketi güncellenir.
+    //  - Kill-switch açık VE ayar açıksa catch-all NRPT'nin var olması GARANTİ edilir (önceki bir bail ya da mod değişimi silmiş olabilir),
+    //    adres uygulama tarafından tutulur (fail-closed). tunnel_enabled() şart: ilk açılışta ayar henüz false'tur ve kullanıcı
+    //    düğmeyle çıkamaz (düğme yalnız tunnel_enabled iken stop_tunnel(true) çağırır).
+    //  - Aksi halde NRPT temizlenir (fail-open), motor listesi süzülmeden yeniden uygulanır ve uyarı görünür olur.
+    // tunnel_enabled ayarı korunur, düğme "kapat" olarak çalışır. Whitelist'te eski davranış (yalnız durum etiketi) korunur.
+    auto bail = [this](const QString& msg) {
+        if (tunnel_mode() == tunel::Mod::Full) {
+            if (tunnel_forced_open_ref()) {
+                tunnel_status->setText("⚠️ " + msg + " DNS kuralları açılışta temizlendi, trafik tünelsiz çıkıyor.");
+                return;
+            }
+            // Kill-switch: önce 127.0.0.54:53 TUTULMALI (başka süreçteyse catch-all kurulmaz: oraya yönlenen DNS ele geçirilebilir), sonra catch-all kurulur.
+            if (tunnel_killswitch() && tunnel_enabled() && tunnel_hold_dns()) {
+                const bool was_unfiltered = tunnel_engine_unfiltered_ref();
+                const int gen = tunnel_generation;
+                tunnel_engine_unfiltered_ref() = false; // DNS fail-closed olacak: motor listesi süzülü
+                if (was_unfiltered) tunnel_engine_dirty = true;
+                run_nrpt(nrpt_script({}, true, true), tunel::nrpt_adds_catchall(true, true), [this, msg, was_unfiltered, gen](int code) {
+                    // Betik sıradayken durum değiştiyse (başka start/stop, süreç başladı, kill-switch kapandı) bu geri çağrı hiçbir şey yapmaz
+                    if (gen != tunnel_generation || tunnel_proc || tunnel_mode() != tunel::Mod::Full || !tunnel_killswitch() || !tunnel_enabled()) return;
+                    if (code == 0) {
+                        tunnel_warn(msg + " Kill-switch açık: DNS 127.0.0.54'e yönlendirildi ve kesik, siteler açılmaz. Tüneli kapatmak için Tünel sayfasındaki düğmeyi kullan. " + kill_switch_limit_note());
+                        if (was_unfiltered) tunnel_reapply_engine_soon(30);
+                    } else {
+                        tunnel_engine_unfiltered_ref() = true;
+                        tunnel_engine_dirty = true;
+                        tunnel_warn(msg + " DNS kuralı kurulamadı, trafik doğrudan çıkıyor.");
+                        tunnel_reapply_engine_soon(30);
+                    }
+                });
+                return;
+            }
+            // Kill-switch kapalı, ayar kapalı (ilk açılış) ya da 127.0.0.54 tutulamadı: fail-open
+            const bool ks_wanted = tunnel_killswitch() && tunnel_enabled();
+            const int open_gen = tunnel_generation;
+            // tutucu, kural silindikten SONRA ve yalnız nesil değişmediyse bırakılır (nesil kontrolü bırakma kararından önce)
+            run_nrpt(nrpt_script({}), false, [this, open_gen](int code) { if (open_gen == tunnel_generation && code == 0) tunnel_release_dns_if_unneeded(); });
+            tunnel_engine_unfiltered_ref() = true; // NRPT temizlendi, trafik doğrudan: motor listesi süzülmeden yeniden uygulanır
+            tunnel_engine_dirty = true;
+            tunnel_reapply_engine_soon(30); // ayar kapalıysa (ilk açılış) gereksiz yeniden uygulama yapmaz
+            tunnel_warn(msg + (ks_wanted ? " Kill-switch UYGULANAMADI (127.0.0.54:53 tutulamadı): DNS kuralları temizlendi, trafik tünelsiz çıkıyor."
+                                         : " DNS kuralları temizlendi, trafik tünelsiz çıkıyor."));
+        } else {
+            tunnel_status->setText("⚠️ " + msg);
+        }
+    };
+    const WgConf c = load_tunnel_conf();
+    if (!c.ok) { bail("Önce bir bağlantı ekle (WireGuard .conf ya da vless://). " + c.error); return; }
+    const QString exe = tunnel_dir() + "/sing-box.exe";
+    if (!QFileInfo::exists(exe)) { bail("Tünel motoru bulunamadı (tunnel\\sing-box.exe). Uygulamayı yeniden kurun."); return; }
+    if (tunnel_proc) {
+        // DNS kuralı .54'e geri alınamadıysa stop_tunnel false döner ve sing-box'ı öldürmez: yeni süreç başlatma
+        if (!stop_tunnel(false)) return;
+    }
+    ++tunnel_generation; // eski nesilden kalan çıkış kontrolleri atılır
+
+    // Mod'a göre yapılandırma (whitelist: mevcut çıktı; full: tüm trafik tünelde, doğrudan liste/süreç/CIDR/GeoIP istisna)
+    bool geoip_missing = false;
+    const tunel::ConfigOptions opts = tunnel_config_options(&geoip_missing);
+    const bool full = opts.mod == tunel::Mod::Full;
+    tunnel_notice.clear();
+    if (geoip_missing) {
+        tunnel_notice = "TR GeoIP açık ama tunnel\\rules\\geoip-tr.srs bulunamadı; GeoIP kuralı eklenmedi.";
+        if (dashboard_widget) dashboard_widget->log_event("TÜNEL", "⚠️ " + tunnel_notice);
+    }
+    QSaveFile cfg(tunnel_dir() + "/config.json");
+    if (!cfg.open(QIODevice::WriteOnly) || cfg.write(tunel::build_singbox_config(c, opts)) < 0 || !cfg.commit()) {
+        bail("Tünel ayarı yazılamadı.");
+        return;
+    }
+
+    // Kill-switch (tam mod): .54'ü kesintisiz tut. Tutulamazsa catch-all KURULMAZ (ele geçirilebilir adrese yönlendirme yok): kill-switch'siz devam + uyarı.
+    bool ks_full = full && opts.killswitch;
+    bool ks_failed = false;
+    if (ks_full && !tunnel_hold_dns()) { ks_full = false; ks_failed = true; }
+    // ks_full false ise .54 tutucu burada BIRAKILMAZ: eski catch-all kural silinene dek hâlâ ona bakıyor olabilir (aşağıdaki betik geri çağrısında bırakılır)
+    tunnel_dns_live = false;
+    tunnel_dns_flip_pending = false;
 
     if (!tunnel_job) {
         HANDLE job = CreateJobObjectW(nullptr, nullptr);
@@ -4746,18 +5363,54 @@ void TheTakanosu_Elite::start_tunnel() {
         proc->deleteLater();
         if (tunnel_proc != proc) return;
         tunnel_proc = nullptr;
+        // İLK iş (sing-box beklenmedik öldü): NRPT canlı .53'e bakıyor ya da bakıyor olabilirse .54'e dönüş işi kuyruğun ÖNÜNE konur
+        // (arkada bekleyen işler önüne geçmez; koşan betik bitince hemen çalışır, GUI donmaz). Kuyruktaki .53 çevirmeleri silinir.
+        // Kalan risk: bu betik uygulanana dek geçen saniyelerde .53 sahipsiz ve kural hâlâ ona bakıyor (yerel bir saldırgan o aralıkta bağlayabilir).
+        if (!tunnel_stopping) {
+            for (int i = nrpt_queue.size() - 1; i >= 0; --i) if (nrpt_queue[i].dns_flip) nrpt_queue.removeAt(i);
+            if (tunnel_dns_live || tunnel_dns_flip_pending) {
+                tunnel_dns_live = false;
+                const bool ks_held = dns_holder().held();
+                run_nrpt(ks_held ? nrpt_script({}, true, true) : nrpt_script({}), tunel::nrpt_adds_catchall(true, ks_held), [this](int code) {
+                    if (code == 0) tunnel_dns_flip_pending = false;
+                    else tunnel_warn("sing-box kapandı ama DNS kuralı 127.0.0.54'e geri alınamadı; DNS kesik kalabilir. Tüneli kapatıp yeniden aç.");
+                }, false, true);
+            }
+        }
+        if (tunnel_monitor) tunnel_monitor->stop();
         reload_tunnel_ui();
         if (tunnel_stopping) return;
-        tunnel_status->setText("⚠️ Tünel beklenmedik şekilde kapandı. Koruma açık: listedeki siteler şu an açılmıyor." + (tail.isEmpty() ? QString() : "\n" + tail));
+        const bool full_now = tunnel_mode() == tunel::Mod::Full;
+        const QString tail_part = tail.isEmpty() ? QString() : "\n" + tail;
+        if (full_now) {
+            // Tam modda motor ölünce TUN kalkar: kill-switch kapalıysa trafik SESSİZCE doğrudan çıkar, bu yüzden uyarı görünür olmalı
+            const QString state = tunnel_killswitch()
+                ? ks_state_text()
+                : QString("Şu an tüm trafik tünelsiz, doğrudan çıkıyor.");
+            tunnel_warn("Tünel beklenmedik şekilde kapandı. " + state + tail_part);
+        } else {
+            tunnel_status->setText("⚠️ Tünel beklenmedik şekilde kapandı. Koruma açık: listedeki siteler şu an açılmıyor." + tail_part);
+        }
         if (tunnel_enabled() && tunnel_restarts++ < 3) QTimer::singleShot(3000, this, [this]() { if (!tunnel_proc && tunnel_enabled()) start_tunnel(); });
+        else if (tunnel_enabled() && full_now) {
+            // Pes edildi: kill-switch tercihine uy. Kapalıysa temiz kapat (NRPT silinir, ayar kapanır, motor listesi tünelsiz hâle döner);
+            // açıksa catch-all NRPT bilerek korunur (fail-closed), kullanıcı elle kapatana kadar DNS kesik kalır.
+            if (tunnel_killswitch()) {
+                tunnel_warn("Tünel 3 yeniden denemeden sonra da kurulamadı. " + ks_state_text() + " Kapatmak için Tünel sayfasındaki düğmeye tıkla ya da kill-switch'i kapat.");
+            } else {
+                tunnel_stop_reason = "Tünel 3 yeniden denemeden sonra da kurulamadı; tam mod kapatıldı. Şu an tüm trafik tünelsiz, doğrudan çıkıyor.";
+                stop_tunnel(true);
+            }
+        }
     });
     tunnel_proc->start(exe, { "run", "-c", tunnel_dir() + "/config.json" });
     if (!tunnel_proc->waitForStarted(4000)) {
-        tunnel_status->setText("⚠️ Tünel motoru başlatılamadı: " + tunnel_proc->errorString());
+        const QString err = tunnel_proc->errorString();
         tunnel_stopping = true;
         tunnel_proc->deleteLater();
         tunnel_proc = nullptr;
         reload_tunnel_ui();
+        bail("Tünel motoru başlatılamadı: " + err);
         return;
     }
     if (tunnel_job) {
@@ -4765,61 +5418,178 @@ void TheTakanosu_Elite::start_tunnel() {
         if (h) { AssignProcessToJobObject(static_cast<HANDLE>(tunnel_job), h); CloseHandle(h); }
     }
 
-    const bool was_enabled = tunnel_enabled();
+    // Motor listesi yalnız gerektiğinde yeniden uygulanır: tünel kapalıdan açığa geçerken (eski !was_enabled davranışı) ya da
+    // mod/liste/bağlantı değişince (tunnel_engine_dirty). Çökme sonrası otomatik yeniden başlatma ve açılış aynı durumu yeniden kurar: çağrılmaz.
+    if (!tunnel_enabled() || tunnel_engine_unfiltered_ref()) tunnel_engine_dirty = true; // süzmesiz çalışan motor tünel açılınca süzülmeli
+    tunnel_engine_unfiltered_ref() = false;
+    tunnel_forced_open_ref() = false;
+    tunnel_ks_warned = false;
     QSettings(takanosu_settings_path(), QSettings::IniFormat).setValue("tunnel_enabled", true);
+    tunnel_exit_fail = 0;
     reload_tunnel_ui();
     tunnel_status->setText("⏳ Tünel kuruluyor: " + c.name + "...");
+    if (ks_failed) tunnel_warn("Kill-switch UYGULANAMADI: 127.0.0.54:53 başka bir süreç tarafından tutuluyor. Tünel kuruluyor ama tünel koparsa trafik doğrudan çıkar.");
 
-    // DNS kuralları (NRPT): listedeki alan adları 127.0.0.53'teki sing-box'a sorulur
-    QProcess* ps = new QProcess(this);
-    hide_console(ps);
-    connect(ps, &QProcess::finished, this, [this, ps, was_enabled](int code) {
-        ps->deleteLater();
-        if (code != 0) { tunnel_status->setText("⚠️ DNS kuralları eklenemedi (NRPT). Tünel çalışmayabilir."); return; }
-        if (!was_enabled && dashboard_widget) dashboard_widget->reapply_engine(); // motor listesinden tünel sitelerini çıkar
-        QTimer::singleShot(4000, this, &TheTakanosu_Elite::check_tunnel_exit);
+    // DNS kuralları (NRPT): sıraya girer, önceki stop/start betikleri bitmeden çalışmaz. Betik önce eski etiketli
+    // tüm kuralları siler (mod değişiminde whitelist alan adı kuralları / kill-switch kalıntısı kalmaz), sonra mod'a göre ekler.
+    // Whitelist: listedeki alan adları 127.0.0.53'teki sing-box'a sorulur. Full: alan adı kuralı yok; kill-switch açıksa catch-all.
+    // Kill-switch'te catch-all önce .54'e kurulur (kesik); sing-box'ın .53'ü tuttuğu PID ile doğrulanınca .53'e çevrilir (tunnel_verify_dns).
+    const QString script = full ? nrpt_script({}, true, ks_full) : nrpt_script(opts.domains);
+    const bool script_needed = !full || ks_full; // full + kill-switch kapalı: betik yalnız temizlik yapar, başarısızlığı tüneli bozmaz
+    const int dns_gen = tunnel_generation;
+    run_nrpt(script, tunel::nrpt_adds_catchall(full, ks_full), [this, script_needed, ks_full, dns_gen](int code) {
+        if (dns_gen != tunnel_generation) return; // eski nesil (bu arada stop/start oldu): tutucuya da dokunma, güncel nesil karar verir
+        if (code == 0 && !ks_full) tunnel_release_dns_if_unneeded(); // kill-switch kapalı: betik catch-all'u sildi, .54 artık hedef değil
+        if (code != 0 && script_needed) { tunnel_status->setText("⚠️ DNS kuralları eklenemedi (NRPT). Tünel çalışmayabilir."); return; }
+        if (ks_full) { tunnel_verify_dns(dns_gen, 0); return; } // motor listesi ve izleme DNS hazır olunca (tunnel_after_dns_ready)
+        tunnel_after_dns_ready();
     });
-    ps->start(powershell_exe(), powershell_args(nrpt_script(domains)));
 }
 
-void TheTakanosu_Elite::stop_tunnel(bool remove_dns_rules) {
+// true: sing-box durduruldu (ya da hiç yoktu). false: DNS kuralı .54'e geri alınamadı, sing-box ÖLDÜRÜLMEDİ (çağıran start_tunnel çağırmamalı).
+// Kapatma (remove_dns_rules) her zaman mümkün olmalı: .54 yazılamazsa etiketli kuralların hepsini silmeyi dener (kullanıcı tüneli kapatıyor,
+// kill-switch de bununla kapanır); o da olmazsa sing-box ölmez ve kullanıcı uyarılır.
+bool TheTakanosu_Elite::stop_tunnel(bool remove_dns_rules) {
+    // sing-box'ı öldürmeden ÖNCE NRPT .54'e geri alınır ve komutun başarılı olduğu doğrulanır (öldürülseydi .53 sahipsiz kalır, kural hâlâ ona bakardı)
+    if (tunnel_proc) {
+        if (!tunnel_dns_back_to_failclosed(25000, 2, 12000, false)) { // kuyruk askıda kalır: yedek yazım koşan/sıradaki betiklerle yarışmasın
+            // Yedek (yalnız kapatmada): etiketli kuralların hepsini sil. YALNIZ hiçbir NRPT betiği koşmuyorsa senkron yazılır; koşan betik
+            // biraz daha beklenir ama ÖLDÜRÜLMEZ (sil/ekle arasında catch-all kaybolur). Hâlâ koşuyorsa yazılmaz.
+            bool cleaned = false;
+            if (remove_dns_rules && nrpt_wait_idle(10000)) cleaned = run_ps_sync(nrpt_script({}), 1, 12000);
+            nrpt_resume();
+            if (!cleaned) {
+                tunnel_warn("Tünelin DNS kuralı 127.0.0.54'e geri alınamadı; güvenlik için tünel durdurulmadı. Biraz sonra yeniden dene.");
+                // Nesil artırıldı: bekleyen .53 doğrulama/çevirme zinciri ölmüştür. Tünel çalışmaya devam ediyor: kill-switch'te zinciri yeniden başlat.
+                if (tunnel_proc && tunnel_mode() == tunel::Mod::Full && tunnel_killswitch() && tunnel_enabled()) tunnel_verify_dns(tunnel_generation, 0);
+                return false;
+            }
+            tunnel_dns_live = false;
+            tunnel_dns_flip_pending = false;
+        } else {
+            nrpt_resume();
+        }
+    }
+    ++tunnel_generation; // uçuştaki çıkış kontrolü sonuçları eskir
+    if (tunnel_monitor) tunnel_monitor->stop();
     if (tunnel_proc) {
         tunnel_stopping = true;
         tunnel_proc->kill();
         tunnel_proc->waitForFinished(3000);
     }
-    if (!remove_dns_rules) return; // yeniden kurulum: kurallar ve ayar yerinde kalır
+    if (!remove_dns_rules) return true; // yeniden kurulum: kurallar ve ayar yerinde kalır (start_tunnel betiği eskileri siler)
     tunnel_restarts = 0;
+    tunnel_exit_fail = 0;
+    tunnel_engine_dirty = false;
+    tunnel_ks_warned = false;
+    tunnel_forced_open_ref() = false;
+    tunnel_engine_unfiltered_ref() = false; // ayar kapanıyor: süzme zaten tunnel_enabled() ile kapanır
     QSettings(takanosu_settings_path(), QSettings::IniFormat).setValue("tunnel_enabled", false);
     reload_tunnel_ui();
     tunnel_status->setText("⏳ Tünel kapatılıyor...");
-    QProcess* ps = new QProcess(this);
-    hide_console(ps);
-    connect(ps, &QProcess::finished, this, [this, ps](int code) {
-        ps->deleteLater();
-        tunnel_status->setText(code == 0 ? "Tünel kapalı. Siteler normal bağlantıyla açılıyor." : "⚠️ DNS kuralları silinemedi. Bilgisayarı yeniden başlatmadan önce tekrar deneyin.");
+    // Etiketli TÜM NRPT kuralları (alan adı kuralları ve full modun catch-all'ı) silinir
+    run_nrpt(nrpt_script({}), false, [this](int code) {
+        if (tunnel_proc || tunnel_enabled()) { tunnel_stop_reason.clear(); return; } // bu arada yeni bir start_tunnel devraldı
+        if (code == 0) tunnel_release_dns_if_unneeded(); // kurallar silindi: .54'e artık kimse yönlenmiyor (silinemediyse ya da kuyrukta catch-all ekleyen iş varsa tutmaya devam)
+        if (!tunnel_stop_reason.isEmpty()) {
+            const QString reason = tunnel_stop_reason;
+            tunnel_stop_reason.clear();
+            tunnel_warn(reason + (code == 0 ? QString() : " (DNS kuralları silinemedi, bilgisayarı yeniden başlatmadan önce tekrar dene.)"));
+        } else {
+            tunnel_status->setText(code == 0 ? "Tünel kapalı. Siteler normal bağlantıyla açılıyor." : "⚠️ DNS kuralları silinemedi. Bilgisayarı yeniden başlatmadan önce tekrar deneyin.");
+        }
         if (dashboard_widget) dashboard_widget->reapply_engine(); // siteleri motor listesine geri koy
     });
-    ps->start(powershell_exe(), powershell_args(nrpt_script({})));
+    return true;
 }
 
 void TheTakanosu_Elite::check_tunnel_exit() {
     if (!tunnel_proc) return;
+    if (tunnel_check_busy) { if (tunnel_monitor) tunnel_monitor->start(2000); return; } // atlanan kontrol yeniden zamanlanır
+    tunnel_check_busy = true;
+    const int gen = tunnel_generation; // başlangıç nesli: start/stop arada olduysa sonuç atılır
     QProcess* p = new QProcess(this);
     hide_console(p);
-    connect(p, &QProcess::finished, this, [this, p](int code) {
+    auto finished = std::make_shared<bool>(false);
+    auto on_done = [this, p, finished, gen](int code) {
+        if (*finished) return;
+        *finished = true;
         const QString out = QString::fromUtf8(p->readAllStandardOutput()).trimmed();
         p->deleteLater();
+        tunnel_check_busy = false;
         if (!tunnel_proc) return;
+        if (gen != tunnel_generation) { if (tunnel_monitor) tunnel_monitor->start(4000); return; } // eski nesil: atıp yeniden kontrol et
         static const QRegularExpression cc("^[A-Z]{2}$");
         const WgConf c = load_tunnel_conf();
-        if (code == 0 && cc.match(out).hasMatch()) {
+        const bool full = tunnel_mode() == tunel::Mod::Full;
+        const bool ok = code == 0 && cc.match(out).hasMatch();
+        if (ok) {
             tunnel_restarts = 0;
-            tunnel_status->setText(out == "TR"
+            tunnel_exit_fail = 0;
+            tunnel_ks_warned = false;
+            if (tunnel_engine_dirty && tunnel_enabled() && dashboard_widget && dashboard_widget->reapply_engine()) tunnel_engine_dirty = false;
+            QString text = out == "TR"
                 ? "⚠️ Tünel çalışıyor ama çıkış hâlâ Türkiye görünüyor. Bağlantı dosyasını kontrol et."
-                : QString("✅ Tünel açık · %1 · çıkış ülkesi: %2").arg(c.name, out));
+                : QString("✅ Tünel açık · %1 · çıkış ülkesi: %2").arg(c.name, out);
+            if (full && out != "TR") text += " · Tam mod";
+            if (!tunnel_notice.isEmpty()) text += "\n⚠️ " + tunnel_notice;
+            tunnel_status->setText(text);
+            if (full && tunnel_monitor) tunnel_monitor->start(60000); // tam modda tünel ölürse trafik sessizce bozulur: periyodik izle
+            return;
         }
-        else tunnel_status->setText("⚠️ Tünel kuruldu ama çıkış doğrulanamadı (sunucuya ulaşılamıyor olabilir). Koruma açık.");
-    });
+        ++tunnel_exit_fail;
+        if (!full) { tunnel_status->setText("⚠️ Tünel kuruldu ama çıkış doğrulanamadı (sunucuya ulaşılamıyor olabilir). Koruma açık."); return; }
+
+        // ---- Tam mod: ardışık 2 başarısızlıkta doğrudan bağlantıya bak; çalışıyorsa tüneli GÖRÜNÜR uyarıyla durdur ----
+        if (tunnel_exit_fail < 2) {
+            tunnel_status->setText("⚠️ Tünel çıkışı doğrulanamadı, yeniden deneniyor...");
+            if (tunnel_monitor) tunnel_monitor->start(8000);
+            return;
+        }
+        // Doğrudan bağlantı sınaması: ipinfo.io varsayılan olarak doğrudan listede. Kullanıcı çıkardıysa sınama tünelden geçer ve anlamsız olur:
+        // bu durumda otomatik durdurma yapılmaz, yalnız görünür uyarı verilir.
+        if (!tunel::domain_matches("ipinfo.io", tunnel_direct_domains())) {
+            tunnel_warn("Tünel çıkışı doğrulanamıyor (ardışık 2 kez). Doğrudan bağlantı da sınanamadı çünkü ipinfo.io doğrudan listede değil. Tüneli elle kapatabilirsin.");
+            if (tunnel_monitor) tunnel_monitor->start(30000);
+            return;
+        }
+        tunnel_check_busy = true;
+        QProcess* d = new QProcess(this);
+        hide_console(d);
+        auto dfinished = std::make_shared<bool>(false);
+        auto d_done = [this, d, dfinished, gen](int dcode) {
+            if (*dfinished) return;
+            *dfinished = true;
+            const QString dout = QString::fromUtf8(d->readAllStandardOutput()).trimmed();
+            d->deleteLater();
+            tunnel_check_busy = false;
+            if (!tunnel_proc) return;
+            if (gen != tunnel_generation) { if (tunnel_monitor) tunnel_monitor->start(4000); return; }
+            static const QRegularExpression dcc("^[A-Z]{2}$");
+            if (dcode == 0 && dcc.match(dout).hasMatch()) {
+                // Doğrudan bağlantı çalışıyor ama tünel yanıt vermiyor: tam mod tüm trafiği tünelden geçirdiği için internet kesik görünür.
+                // Kill-switch açıksa otomatik durdurma YAPILMAZ: durdurmak trafiği sessizce tünelsiz bırakır ve kullanıcının koruma tercihini çiğner.
+                // Yalnız sing-box'ı durdurup ayarı korumak yeterli olmaz (catch-all NRPT yine de kalırdı), en basit güvenli seçenek: dokunma, uyar, yavaş izle.
+                if (tunnel_killswitch()) {
+                    // Uyarı (tepsi bildirimi dahil) yalnız bir kez; sonraki turlarda yalnız durum etiketi güncellenir. Tünel sağlıklı olunca bayrak sıfırlanır.
+                    const QString ks_text = "Tünel çıkışı 2 kez doğrulanamadı ama doğrudan bağlantı çalışıyor. Kill-switch açık: DNS kuralları yerinde, tüneli elle kapat (Tünel sayfasındaki düğme) ya da bağlantı dosyasını kontrol et. " + kill_switch_limit_note();
+                    if (!tunnel_ks_warned) { tunnel_ks_warned = true; tunnel_warn(ks_text); }
+                    else if (tunnel_status) tunnel_status->setText("⚠️ " + ks_text);
+                    if (tunnel_monitor) tunnel_monitor->start(30000);
+                    return;
+                }
+                tunnel_stop_reason = "Tünel çıkışı 2 kez doğrulanamadı ama doğrudan bağlantı çalışıyor. Tam mod durduruldu; şu an trafik tünelsiz, doğrudan çıkıyor. Bağlantı dosyasını kontrol edip tüneli yeniden aç.";
+                stop_tunnel(true);
+            } else {
+                tunnel_warn("Tünel çıkışı ve doğrudan bağlantı yanıt vermiyor (ağ kesik olabilir). İzlemeye devam ediliyor.");
+                if (tunnel_monitor) tunnel_monitor->start(15000);
+            }
+        };
+        connect(d, &QProcess::finished, this, [d_done](int dcode, QProcess::ExitStatus st) { d_done(st == QProcess::NormalExit ? dcode : -1); });
+        connect(d, &QProcess::errorOccurred, this, [d_done](QProcess::ProcessError e) { if (e == QProcess::FailedToStart) d_done(-1); });
+        d->start(sys_tool("curl.exe"), { "-s", "--ssl-no-revoke", "--max-time", "8", "https://ipinfo.io/country" });
+    };
+    connect(p, &QProcess::finished, this, [on_done](int code, QProcess::ExitStatus st) { on_done(st == QProcess::NormalExit ? code : -1); });
+    connect(p, &QProcess::errorOccurred, this, [on_done](QProcess::ProcessError e) { if (e == QProcess::FailedToStart) on_done(-1); });
     p->start(sys_tool("curl.exe"), { "-s", "--ssl-no-revoke", "--max-time", "12", QString("https://%1/country-iso").arg(TUNNEL_CHECK_DOMAIN) });
 }
