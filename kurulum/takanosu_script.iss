@@ -57,10 +57,10 @@ Type: files; Name: "{app}\takanosu_logs.txt"
 Type: filesandordirs; Name: "{app}\update_cache"
 
 ; VC++ çalışma zamanı APP-LOCAL dağıtılır ({app} içinde, exe'nin yanında): kurulu exe "MSVCP140.dll bulunamadı" ile hiç açılmıyordu (temiz Windows'ta
-; VC++ Redistributable yok) ve kaldırmadaki --tunnel-cleanup/--restore-dns bu yüzden sessizce zaman aşımına düşüyordu. DLL'ler derleme betiğinde
-; (.calisma\build.cmd) VS'nin VC\Redist\MSVC\<sürüm>\x64\Microsoft.VC*.CRT klasöründen x64\Release'e kopyalanır; yoksa paket derlenmez.
+; VC++ Redistributable yok) ve kaldırmadaki --tunnel-cleanup/--restore-dns bu yüzden sessizce zaman aşımına düşüyordu. DLL'ler derlemeden önce
+; VS'nin VC\Redist\MSVC\<sürüm>\x64\Microsoft.VC*.CRT klasöründen x64\Release'e kopyalanır (docs\gelistirme.md); yoksa paket derlenmez.
 #if !FileExists(SourcePath + "..\x64\Release\vcruntime140.dll") || !FileExists(SourcePath + "..\x64\Release\vcruntime140_1.dll") || !FileExists(SourcePath + "..\x64\Release\msvcp140.dll") || !FileExists(SourcePath + "..\x64\Release\msvcp140_1.dll") || !FileExists(SourcePath + "..\x64\Release\msvcp140_2.dll")
-  #error VC++ calisma zamani DLL'leri x64\Release altinda yok. Once .calisma\build.cmd calistirin (VC\Redist\...\Microsoft.VC*.CRT\*.dll kopyalar).
+  #error VC++ calisma zamani DLL'leri x64\Release altinda yok. VC\Redist\MSVC\<surum>\x64\Microsoft.VC*.CRT\*.dll dosyalarini x64\Release altina kopyalayin (docs\gelistirme.md).
 #endif
 
 [Files]

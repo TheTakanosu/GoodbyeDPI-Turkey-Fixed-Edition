@@ -22,7 +22,7 @@ Qt DLL'leri, GoodbyeDPI ve Zapret ikilileri depoda yoktur. Derlemeden önce bunl
 - `x64/Release/goodbyedpi/x86_64/`: [GoodbyeDPI](https://github.com/ValdikSS/GoodbyeDPI/releases) `x86_64` klasörü
 - `x64/Release/zapret/`: [Zapret](https://github.com/bol-van/zapret/releases) içinden `winws.exe`, `WinDivert.dll`, `WinDivert64.sys`, `cygwin1.dll`, `fake\` klasörü ve lisans dosyası
 - Qt DLL'leri: derledikten sonra `windeployqt x64\Release\TheTakanosu_Elite.exe`
-- VC++ çalışma zamanı (app-local): `VC\Redist\MSVC\<sürüm>\x64\Microsoft.VC*.CRT\*.dll` dosyalarını `x64\Release\` altına kopyalayın (yerel betik bunu yapar). Kurulu uygulama temiz Windows'ta VC++ Redistributable olmadan açılmaz; DLL'ler yoksa Inno betiği derlenmez. `vc_redist.x64.exe` pakete konmaz.
+- VC++ çalışma zamanı (app-local): `VC\Redist\MSVC\<sürüm>\x64\Microsoft.VC*.CRT\*.dll` dosyalarını `x64\Release\` altına kopyalayın. Kurulu uygulama temiz Windows'ta VC++ Redistributable olmadan açılmaz; DLL'ler yoksa Inno betiği derlenmez. `vc_redist.x64.exe` pakete konmaz.
 
 ## Derleme
 
