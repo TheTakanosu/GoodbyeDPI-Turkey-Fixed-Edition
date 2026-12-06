@@ -49,3 +49,7 @@ Evet, **Başlangıçta Çalıştır** açıksa. Uygulama bunun için Windows Gö
 ## Hangi ISS'lerde çalışıyor?
 
 Bu sürüm Türk Telekom'da ayrıntılı test edildi. Superonline ve TurkNet için profil sırası önceki sürümlerin kullanıcı deneyimine dayanıyor. **Vodafone ve Kablonet** için henüz yeterli veri yok. Bu ISS'lerden birini kullanıyorsanız [tanı raporunuzu göndermeniz](sorun-giderme.md#tanı-raporu) çok işe yarar.
+
+## Kill-switch açıkken uygulamayı kapatırsam ne olur?
+
+Tünel Modu'nda **Tam mod + kill-switch** açıksa uygulama kapansa bile DNS kuralı (tüm sorgular yerel bir adrese, 127.0.0.54'e yönlenir) bilerek kalır: tünel düşünce DNS'in sızmaması için internet çözümlemesi kesilir. Uygulama kapalıyken o adresi tutan bir süreç olmadığından, aynı bilgisayardaki başka bir standart kullanıcı teorik olarak o adresi bağlayıp DNS yanıtlayabilir. Tek kullanıcılı bir kişisel bilgisayarda pratik risk düşüktür. Bu davranışı istemiyorsanız kill-switch'i kapatın: kural silinir ve DNS normale döner.
