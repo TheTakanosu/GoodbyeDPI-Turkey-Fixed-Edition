@@ -12,6 +12,14 @@ Kendiniz doğrulayabilirsiniz:
 
 **Kaspersky** WinDivert'i engelliyor. Uygulama Kaspersky açıkken çalışmayabilir.
 
+## Akıllı Uygulama Denetimi (Smart App Control) Elite'i engelliyor, ne yapabilirim?
+
+Windows 11'in bu özelliği, Microsoft'un bulut hizmetinin tanımadığı **imzasız** programları engeller. Elite ve kullandığı motorlar (GoodbyeDPI, Zapret, sing-box) imzasızdır. Uyarıda "Yine de çalıştır" seçeneği yoktur ve Windows tek bir uygulamaya istisna tanımaz.
+
+- **Açık mı, bakın:** Windows Güvenliği → Uygulama ve tarayıcı denetimi → Akıllı Uygulama Denetimi.
+- **Tek yol kapatmaktır, karar sizindir.** Kapatmak, bütün programlar için bir korumayı kaldırır; Microsoft Defender çalışmaya devam eder.
+- **Geri açmak:** Microsoft'a göre güncel Windows 11'de sıfırlamadan geri açılabiliyor. Eski sürümlerde Windows'u sıfırlamak gerekebilir; kapatmadan önce Windows'u güncelleyin.
+
 ## Oyunlarda ban yer miyim?
 
 Bazı anti-cheat sistemleri (EAC, BattlEye, FACEIT) WinDivert sürücüsünü görünce oyunu başlatmıyor. Bunun için **Otomatik Oyun Modu** var:

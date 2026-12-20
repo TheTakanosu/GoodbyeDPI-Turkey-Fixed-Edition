@@ -28,6 +28,9 @@ Discord gibi erişimi engellenmiş sitelere VPN kullanmadan erişmenizi sağlar.
 
 ## Kurulum
 
+> [!IMPORTANT]
+> **Windows 11'de Akıllı Uygulama Denetimi (Smart App Control) açıksa** yalnız imzalı ya da Microsoft'un tanıdığı programlar çalışır. Elite ve kullandığı motorlar imzalı değil (sertifika her yıl para istiyor), bu yüzden Windows kurulumu bile engelleyebilir. Windows tek bir uygulamaya istisna tanımaz: tek yol **Windows Güvenliği > Uygulama ve tarayıcı denetimi** bölümünden kapatmaktır ve bazı sürümlerde Windows sıfırlanmadan geri açılamaz. Karar sizin. [Ayrıntılar](docs/sss.md#akıllı-uygulama-denetimi-smart-app-control-elitei-engelliyor-ne-yapabilirim)
+
 1. [**Son sürümü indirin**](https://github.com/TheTakanosu/GoodbyeDPI-Turkey-Fixed-Edition/releases/latest). Sayfanın altındaki **Assets** bölümünde `_Setup.exe` ile biten dosya.
 2. Çalıştırın. Eski GoodbyeDPI kurulumlarından kalan servisler kurulum sırasında otomatik temizlenir.
 3. Masaüstündeki **The Takanosu Elite** kısayolunu açın ve **OTONOM SİSTEMİ BAŞLAT**'a basın.
