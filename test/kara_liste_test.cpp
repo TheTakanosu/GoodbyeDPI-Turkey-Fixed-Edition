@@ -95,6 +95,9 @@ int main(int argc, char** argv) {
     CHECK(!valid_domain("disc ord.com"));
     CHECK(!valid_domain("-a.com"));
     CHECK(!valid_domain("a.com\";calc"));
+    CHECK(!valid_domain("a.com\n"));    // sondaki satır sonu geçersiz (eski "$" kabul ediyordu)
+    CHECK(!valid_domain("a.com\r\n"));
+    CHECK(!valid_domain("\na.com"));
 
     std::printf(failures == 0 ? "\nTUM TESTLER GECTI\n" : "\n%d TEST BASARISIZ\n", failures);
     return failures == 0 ? 0 : 1;

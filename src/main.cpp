@@ -6,6 +6,44 @@
 #include <cstring>
 #include <QFile>
 
+// Kaldırıcı bu iki modu "--done-file <yol>" ve "--pid-file <yol>" ile çalıştırır (PowerShell sarmalayıcı açmadan zaman aşımlı bekleme):
+// başlarken kendi PID'i pid-file'a yazılır (zaman aşımında yalnız bu süreç öldürülsün), iş bitince çıkış kodu done-file'a yazılır.
+// done-file ATOMİK yazılır: önce geçici dosya, sonra yeniden adlandırma; kaldırıcı yarım/boş içeriği "bitmedi" sayar.
+// Yollar QCoreApplication::arguments()'tan alınır (Unicode güvenli). Yol verilmediyse hiçbir şey yazılmaz.
+static QString cli_arg(const QString& name)
+{
+    const QStringList a = QCoreApplication::arguments();
+    for (int i = 1; i + 1 < a.size(); ++i) if (a[i] == name) return a[i + 1];
+    return QString();
+}
+
+static void cli_write_pid()
+{
+    const QString path = cli_arg("--pid-file");
+    if (path.isEmpty()) return;
+    QFile f(path);
+    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        f.write(QByteArray::number(static_cast<qlonglong>(QCoreApplication::applicationPid())));
+        f.close(); // hemen boşalt: kaldırıcı zaman aşımında bu dosyadan PID okur
+    }
+}
+
+static int finish_cli(int code)
+{
+    const QString path = cli_arg("--done-file");
+    if (!path.isEmpty()) {
+        const QString tmp = path + ".tmp";
+        QFile f(tmp);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            f.write(QByteArray::number(code));
+            f.close();
+            QFile::remove(path);
+            if (!QFile::rename(tmp, path)) QFile::remove(tmp);
+        }
+    }
+    return code;
+}
+
 int main(int argc, char *argv[])
 {
     // 🧪 Öz-test modu: tek kopya kilidini atla, diğer açık kopyaları kapat, tüm profilleri test edip rapor yaz
@@ -15,8 +53,9 @@ int main(int argc, char *argv[])
         // Kaldırıcı çağırır: şifreli DNS modu açıksa önceki DNS ayarlarını geri yükle ve çık
         if (strcmp(argv[i], "--restore-dns") == 0) {
             QCoreApplication core(argc, argv);
+            cli_write_pid();
             const bool v6 = takanosu_restore_ipv6_dns();
-            return (takanosu_restore_dns() && v6) ? 0 : 1;
+            return finish_cli((takanosu_restore_dns() && v6) ? 0 : 1);
         }
         if (strcmp(argv[i], "--scan-games") == 0 && i + 1 < argc) {
             QCoreApplication core(argc, argv);
@@ -27,7 +66,8 @@ int main(int argc, char *argv[])
         }
         if (strcmp(argv[i], "--tunnel-cleanup") == 0) {
             QCoreApplication core(argc, argv);
-            return takanosu_tunnel_cleanup() ? 0 : 1;
+            cli_write_pid();
+            return finish_cli(takanosu_tunnel_cleanup() ? 0 : 1);
         }
     }
     if (self_test) {
